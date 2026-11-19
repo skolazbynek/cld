@@ -174,6 +174,198 @@ class TestTicketClaudeMdBrokerSection:
         assert "cld broker" not in self._claude_md(tmp_path, broker_wired=True, known_hosts=False)
 
 
+class TestTicketClaudeMdCodeChecksSection:
+    """The formatter/linter section does not depend on the broker: every
+    ticket container has the tools, so every boot writes it."""
+
+    def _claude_md(self, tmp_path, broker_wired: bool) -> str:
+        root = tmp_path / "ticket"
+        root.mkdir()
+        _source_container_init(tmp_path, f"write_ticket_claude_md {root} t '| cld | abc | isolated | jj |\n'",
+                               broker_wired)
+        return (root / "CLAUDE.md").read_text()
+
+    @pytest.mark.parametrize("broker_wired", [False, True])
+    def test_section_is_written_for_every_container(self, tmp_path, broker_wired):
+        text = self._claude_md(tmp_path, broker_wired=broker_wired)
+        assert "## Format and lint before committing" in text
+        assert "`black`, `isort`, `flake8` and `prettier` are on PATH" in text
+        assert "poetry run mypy <target>" in text
+        assert "skill" in text and "`code-checks`" in text
+        # The section is a pointer, not a copy of the skill: no repo-wide advice.
+        assert "black ." not in text
+        assert "isort ." not in text
+        assert "prettier --write ." not in text
+
+
+SKILL_MD = (CONTAINER_INIT_SH.parent.parent.parent
+            / ".claude" / "skills" / "code-checks" / "SKILL.md")
+BASE_DOCKERFILE = (CONTAINER_INIT_SH.parent.parent.parent
+                   / "imgs" / "claude-base" / "Dockerfile.claude-base")
+
+# "`black` (26.10.1)" in the skill's opening paragraph: the tools it promises on PATH.
+SKILL_PATH_TOOL = re.compile(r"`([a-z0-9][a-z0-9-]*)` \((\d+\.\d+\.\d+)\)")
+
+# A shell function definition in either form: `name() {` or `function name {`.
+SHELL_FUNCTION = re.compile(
+    r"^\s*(?:function\s+(?P<keyword>\w+)\s*\{|(?P<posix>\w+)\s*\(\)\s*\{)",
+    re.MULTILINE,
+)
+
+
+def _bash_blocks(text: str) -> list[str]:
+    """The fenced bash snippets in the skill; each one is a fresh shell."""
+    return re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
+
+
+def _jj_block(text: str) -> str:
+    """The jj block, told apart from the git one by its diff call."""
+    for block in _bash_blocks(text):
+        if "jj diff --name-only" in block:
+            return block
+    raise AssertionError("the skill has no jj block")
+
+
+def _shell_function_names(block: str) -> set[str]:
+    return {
+        match.group("keyword") or match.group("posix")
+        for match in SHELL_FUNCTION.finditer(block)
+    }
+
+
+def _is_called(block: str, name: str) -> bool:
+    """True when *name* appears in command position: at a line start, after a
+    command separator, or after `then`/`do`. This ignores the word inside an
+    argument, such as `poetry run mypy`."""
+    pattern = rf"(?:^|[;|&({{]|\bthen\b|\bdo\b)\s*{re.escape(name)}(?![\w])"
+    return re.search(pattern, block, re.MULTILINE) is not None
+
+
+def _dockerfile_runs(text: str) -> str:
+    """The image's RUN instructions only: comment lines dropped and line
+    continuations joined. A commented-out install installs nothing."""
+    joined = text.replace("\\\n", " ")
+    return "\n".join(
+        line for line in joined.splitlines()
+        if line.startswith("RUN ") and not line.lstrip().startswith("#")
+    )
+
+
+def _pins(tool: str, version: str, runs: str) -> bool:
+    """True when *runs* pins *tool* at exactly *version*. The trailing boundary
+    stops a short pin from matching a longer version, e.g. 26.10.1 in 26.10.10."""
+    return re.search(
+        rf"\b{re.escape(tool)}(?:==|@){re.escape(version)}(?!\.?\d)", runs
+    ) is not None
+
+
+def _unpinned_tools(promised: dict[str, str], runs: str) -> list[str]:
+    """Tools promised on PATH that the image's RUN lines do not install."""
+    return [
+        tool for tool, version in promised.items()
+        if not _pins(tool, version, runs)
+    ]
+
+
+class TestSkillToolsArePinnedInTheImage:
+    """The skill tells agents these tools are already on PATH, so the base image
+    must install every one of them at that version -- a Dockerfile regression, or
+    a skill naming a tool the image does not ship, fails here. Non-Docker: it
+    only reads the two files."""
+
+    def test_every_tool_the_skill_promises_is_pinned_in_the_dockerfile(self):
+        tools = dict(SKILL_PATH_TOOL.findall(SKILL_MD.read_text()))
+        assert tools, f"{SKILL_MD} no longer promises any tool on PATH"
+        assert {"black", "isort", "flake8", "prettier"} <= set(tools)
+        runs = _dockerfile_runs(BASE_DOCKERFILE.read_text())
+        assert _unpinned_tools(tools, runs) == []
+        # mypy comes from the repo's Poetry environment, not the image.
+        assert "mypy" not in runs
+
+    def test_a_tool_the_image_lacks_fails_the_check(self, tmp_path):
+        """The guard has teeth: an uninstalled tool in the skill's promise is caught."""
+        fake = tmp_path / "SKILL.md"
+        fake.write_text("`black` (26.10.1) and `ruff` (0.9.0) are on PATH.\n")
+        tools = dict(SKILL_PATH_TOOL.findall(fake.read_text()))
+        assert _unpinned_tools(tools, _dockerfile_runs(BASE_DOCKERFILE.read_text())) == ["ruff"]
+
+    def test_a_commented_out_run_line_does_not_pin_a_tool(self, tmp_path):
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(
+            "# RUN uv tool install black==26.10.1\n"
+            "RUN uv tool install isort==9.0.2\n"
+        )
+        tools = {"black": "26.10.1", "isort": "9.0.2"}
+        assert _unpinned_tools(tools, _dockerfile_runs(dockerfile.read_text())) == ["black"]
+
+    def test_a_longer_version_does_not_satisfy_a_shorter_pin(self):
+        runs = "RUN uv tool install black==26.10.10"
+        assert _unpinned_tools({"black": "26.10.1"}, runs) == ["black"]
+
+
+class TestSkillSnippetsAreSelfContained:
+    """Every Bash call is a fresh shell, so a helper defined in one block is
+    "command not found" in the next, and the pipeline's exit status hides it.
+    A function defined and called inside ONE block is fine -- that is a single
+    shell -- but never shared between blocks. A ticket's anchor ref hardcoded
+    in the skill is also wrong for every other ticket (and the git ref differs
+    from the jj change id), so both blocks must take the anchor from the
+    exported `*_ANCHOR` variable instead."""
+
+    def test_no_function_is_shared_between_blocks(self):
+        blocks = _bash_blocks(SKILL_MD.read_text())
+        assert blocks, "the skill has no bash blocks"
+        defined = set().union(*(_shell_function_names(block) for block in blocks))
+        for name in defined:
+            for block in blocks:
+                without_definitions = SHELL_FUNCTION.sub("", block)
+                if _is_called(without_definitions, name):
+                    assert name in _shell_function_names(block), (
+                        f"function {name!r} is used in a block that does not define it"
+                    )
+        assert "refs/cld/anchor/t." not in SKILL_MD.read_text()
+
+    def test_the_shared_function_guard_catches_both_definition_syntaxes(self):
+        assert _shell_function_names("helper() {\n  :\n}") == {"helper"}
+        assert _shell_function_names("function helper {\n  :\n}") == {"helper"}
+
+    def test_every_block_parses_as_bash(self):
+        """A broken shell construct in any snippet fails here, not in a container."""
+        blocks = _bash_blocks(SKILL_MD.read_text())
+        assert blocks, "the skill has no bash blocks"
+        for block in blocks:
+            # The reader fills the placeholders in; `foo/<bar>` is otherwise an
+            # invalid redirection to bash.
+            parsed = re.sub(r"<[a-z_]+>", "x", block)
+            result = subprocess.run(["bash", "-n", "-c", parsed],
+                                    capture_output=True, text=True)
+            assert result.returncode == 0, result.stderr
+
+    def test_a_failed_jj_listing_is_fatal(self, tmp_path):
+        """A bad or missing anchor makes `jj diff` fail on stderr; the block
+        must exit 1 instead of printing "No changed files." and exiting 0. The
+        tools are faked so nothing leaves the sandbox."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        fakebin = tmp_path / "bin"
+        fakebin.mkdir()
+        for name, status in (("jj", 1), ("black", 0), ("isort", 0),
+                             ("flake8", 0), ("prettier", 0)):
+            fake = fakebin / name
+            fake.write_text(f"#!/bin/sh\nexit {status}\n")
+            fake.chmod(0o755)
+        script = _jj_block(SKILL_MD.read_text()).replace(
+            "/workspace/<slug>/<repo>", str(repo))
+        env = {k: v for k, v in os.environ.items() if k != "REPO_ANCHOR"}
+        env["PATH"] = f"{fakebin}:{env['PATH']}"
+        env["AGENT_ANCHOR_HASH"] = "0" * 40
+        result = subprocess.run(["bash", "-c", script], capture_output=True,
+                                text=True, env=env, cwd=tmp_path)
+        assert result.returncode == 1, result.stderr
+        assert "No changed files" not in result.stdout
+        assert "ERROR: jj diff failed" in result.stderr
+
+
 class TestTicketClaudeMdBookmarkNames:
     def test_names_the_ticket_bookmarks(self, tmp_path):
         root = tmp_path / "ticket"

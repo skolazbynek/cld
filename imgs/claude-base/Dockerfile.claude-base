@@ -68,6 +68,23 @@ RUN npm install -g --prefix ~/.local pyright@1.1.414
 # Install uv/uvx (needed by uvx-based MCP servers, e.g. mcp-grafana)
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh
 
+# Install pinned Python formatters/linters in every container, so the repos the
+# agents work in have them already and need no per-container install. `uv tool`
+# puts the executables in ~/.local/bin. Versions are pinned deliberately and
+# bumped by hand: target repos pin their own versions in .pre-commit-config.yaml,
+# so a mismatch shows up as reformatting noise -- the fix is to change the pin
+# here. `uv` is not on PATH yet at this point (the ENV PATH line is further
+# down), hence the explicit path.
+RUN ~/.local/bin/uv tool install black==26.10.1 && \
+    ~/.local/bin/uv tool install isort==9.0.2 && \
+    ~/.local/bin/uv tool install flake8==7.5.0
+
+# Install Prettier, the formatter the JS/TS repos run through pre-commit. Pinned
+# deliberately and bumped by hand, same reasoning as the Python tools above: the
+# repos pin their own version in .pre-commit-config.yaml, so a mismatch shows up
+# as reformatting noise and the fix is to change the pin here.
+RUN npm install -g --prefix ~/.local prettier@3.10.1
+
 # Install cld runtime dependencies (keep in sync with pyproject.toml).
 RUN pip install --user "mcp[cli]>=1.0,<2.0" "typer>=0.9" "pyyaml>=6.0,<7.0" "tomlkit>=0.15.1,<1.0"
 

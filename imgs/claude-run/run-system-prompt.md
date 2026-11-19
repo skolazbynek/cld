@@ -10,3 +10,9 @@ CRITICAL INSTRUCTIONS:
    - What you tried
    - Why each approach failed
    - What would be needed to complete the task
+
+This container has `black`, `isort`, `flake8` and `prettier` on PATH; run them
+on the files you changed before you report the work done, run `prettier` only
+when the repo has a prettier config, and run `flake8` only when the repo
+configures it (`.flake8`, a `[flake8]` section, or a pre-commit hook). The
+project environment is not installed here, so mypy is not available.

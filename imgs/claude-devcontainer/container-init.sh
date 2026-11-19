@@ -131,6 +131,16 @@ or restart the server.
 EOF
         fi
     fi
+    cat >> "$ticket_root/CLAUDE.md" <<'EOF'
+
+## Format and lint before committing
+
+`black`, `isort`, `flake8` and `prettier` are on PATH. `mypy` is not in the
+image: ticket containers install its Poetry environment only for a repo with
+`bootstrap = true`, task-agent containers install the project automatically,
+and `cld run` never does. From the Python project folder run
+`poetry run mypy <target>`; see skill `code-checks`.
+EOF
     echo "[cld] wrote ${ticket_root}/CLAUDE.md"
 }
 
