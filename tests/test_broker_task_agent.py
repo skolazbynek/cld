@@ -17,7 +17,7 @@ from tests.broker_fakes import _fakebin, _write_registry, conf  # noqa: F401 -- 
 
 @pytest.fixture(autouse=True)
 def installed(monkeypatch):
-    monkeypatch.setattr(core, "REGISTRY", {"task-agent": task_agent.ACTION})
+    monkeypatch.setattr(core, "REGISTRY", {action.name: action for action in task_agent.ACTION})
 
 
 def _forwarded(out: str) -> list[str]:

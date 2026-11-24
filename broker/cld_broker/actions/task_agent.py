@@ -101,11 +101,11 @@ def _shutdown(req: Request) -> int:
     return _run(req, "shutdown", ["--parent", req.caller.name, *(["--all"] if all_ else []), *name])
 
 
-ACTION = contract.Action("task-agent", {
+ACTION = (contract.Action("task-agent", {
     "start": contract.Op(_start, START_KINDS, repo="registry", options=_START_OPTIONS),
     "status": contract.Op(_status, ALL_KINDS),
     "logs": contract.Op(_logs, ALL_KINDS,
                         options=contract.OptionSpec(values={"-n": "tail", "--tail": "tail"})),
     "shutdown": contract.Op(_shutdown, ALL_KINDS,
                             options=contract.OptionSpec(values={}, flags={"--all": "all"})),
-})
+}),)

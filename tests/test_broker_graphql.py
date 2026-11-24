@@ -37,7 +37,7 @@ _NO_SECRETS = secrets.Secrets("/none/.env", ".", None, None)
 
 
 def _op(name: str):
-    return graphql.ACTION.ops[name].run
+    return graphql.ACTION[0].ops[name].run
 
 
 @pytest.fixture
@@ -553,7 +553,7 @@ class TestGraphqlSweepRoute:
     @pytest.fixture
     def run(self, tmp_path, monkeypatch, conf):
         conf["REQUEST_LOG"] = str(tmp_path / "requests.log")
-        monkeypatch.setattr(core, "REGISTRY", {"graphql": graphql.ACTION})
+        monkeypatch.setattr(core, "REGISTRY", {"graphql": graphql.ACTION[0]})
         monkeypatch.setenv("FAKE_JJ_LOG", str(tmp_path / "jj.log"))
         monkeypatch.setenv("FAKE_DOCKER_LOG", str(tmp_path / "docker.log"))
         _fakebin(tmp_path, monkeypatch, jj=_FAKE_JJ_VERSION + 'printf "%s\\n" "$*" >> "$FAKE_JJ_LOG"\n', docker="""

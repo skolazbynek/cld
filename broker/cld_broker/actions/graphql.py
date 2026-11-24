@@ -464,7 +464,7 @@ def _op_sweep(req: Request) -> int:
     return 0
 
 
-ACTION = Action("graphql", {
+ACTION = (Action("graphql", {
     "start": Op(_op_start, _ALL, repo="mounted", revision="required", secrets="staged"),
     "restart": Op(_op_restart, _ALL, repo="mounted", revision="required", secrets="staged"),
     "stop": Op(_op_stop, _ALL, repo="mounted"),
@@ -474,4 +474,4 @@ ACTION = Action("graphql", {
     "introspect": Op(_op_introspect, _ALL, repo="mounted", secrets="read"),
     "endpoints": Op(_op_endpoints, _ALL, repo="mounted", secrets="read"),
     "sweep": Op(_op_sweep, _HOST),
-})
+}),)
