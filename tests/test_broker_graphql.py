@@ -3,50 +3,53 @@
 from __future__ import annotations
 
 import base64
-import errno
 import http.server
+import io
 import json
 import os
-import re
-import shutil
-import socket
 import subprocess
-import sys
 import threading
-import time
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 
-from cld import docker as cld_docker
-from cld_broker import caller, contract, core, host, output, runner, secrets, store
+from cld_broker import caller, contract, core, host, output, secrets
+from cld_broker.actions import graphql
 from cld_broker.contract import BadRequest, Denied
 from tests.broker_fakes import (  # noqa: F401 -- fixtures become visible to pytest here
-    LegacyBroker, _FAKE_JJ_VERSION, _fakebin, _make_store, _mode, _mount_specs,
-    _parse_mounts, _real_host_jj_version, _refused, _secrets_at, _write_cld_config,
-    _write_registry, conf, host_jj_version, repo, runner_image_jj, stage,
+    _FAKE_JJ_VERSION, _break_commondir_redirect, _fakebin, _make_store, _mode, _mount_specs,
+    _secrets_at, _write_cld_config, conf, host_jj_version, repo, runner_image_jj, stage,
 )
-from tests.conftest import forge_commit_graph_parent
-
-BROKER_PY = Path(__file__).resolve().parent.parent / "broker" / "cld-broker.py"
-broker = LegacyBroker("cld_broker.actions.graphql")
 
 
-def _exit_code(excinfo) -> int:
-    return excinfo.value.code
+def _request(repo: str, *, session: str = "a.t1.test", secrets_: secrets.Secrets | None = None,
+             revision: str | None = None, args: list[str] | None = None,
+             caller_: contract.Caller | None = None) -> contract.Request:
+    """A graphql Request as the core hands it to an op; the op is called directly."""
+    return contract.Request(
+        caller=caller_ or caller.CliCaller(session, repo, "@"), action="graphql", op="",
+        repo=repo, revision=revision, secrets=secrets_, args=args or [], options={},
+        flags=frozenset(), masker=output.Masker(),
+    )
+
+
+_NO_SECRETS = secrets.Secrets("/none/.env", ".", None, None)
+
+
+def _op(name: str):
+    return graphql.ACTION.ops[name].run
 
 
 @pytest.fixture
-def docker_log(tmp_path, monkeypatch) -> Path:
+def docker_log(tmp_path, monkeypatch, conf) -> Path:
     """Fake docker for `graphql start`: the argv of its `docker run` lands in the returned file."""
     log = tmp_path / "docker.log"
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
-    monkeypatch.setattr(broker, "sweep_gql_orphans", lambda: None)
-    monkeypatch.setattr(broker, "do_graphql_status", lambda scope, tip: None)
-    monkeypatch.setattr(broker, "_probe", lambda url, timeout: True)
-    monkeypatch.setattr(broker, "_venv_cache_args", lambda repo, image: [])
-    broker.CONF["GRAPHQL_BIND"] = "127.0.0.1"
+    monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
+    monkeypatch.setattr(graphql, "do_graphql_status", lambda req: 0)
+    monkeypatch.setattr(graphql, "_probe", lambda url, timeout: True)
+    monkeypatch.setattr(graphql.runner, "venv_cache_args", lambda repo, image: [])
+    host.CONF["GRAPHQL_BIND"] = "127.0.0.1"
     _fakebin(tmp_path, monkeypatch, docker="""
 case "$1" in
   run) printf '%s\n' "$@" > "$FAKE_DOCKER_LOG" ;;
@@ -77,21 +80,20 @@ class TestCheckUrlAllowlisted:
             ("http:///graphql", False),
         ],
     )
-    def test_allowlist_decision(self, url, allowed, capsys):
+    def test_allowlist_decision(self, url, allowed):
         if allowed:
-            broker.check_url_allowlisted(url)
+            graphql.check_url_allowlisted(url)
             return
-        with pytest.raises(SystemExit) as excinfo:
-            broker.check_url_allowlisted(url)
-        assert _exit_code(excinfo) != 0
-        assert "denied" in capsys.readouterr().err
+        with pytest.raises(Denied) as excinfo:
+            graphql.check_url_allowlisted(url)
+        assert "denied" in str(excinfo.value)
 
-    def test_userinfo_bypass_resolves_to_real_host_not_allowlisted_prefix(self, capsys):
+    def test_userinfo_bypass_resolves_to_real_host_not_allowlisted_prefix(self):
         """Regression pin for the exact C1 bug: prove the denial names the real
         connect target (evil.com), not the allowlisted-looking prefix."""
-        with pytest.raises(SystemExit):
-            broker.check_url_allowlisted("http://allowed.example:80@evil.com/")
-        err = capsys.readouterr().err
+        with pytest.raises(Denied) as excinfo:
+            graphql.check_url_allowlisted("http://allowed.example:80@evil.com/")
+        err = str(excinfo.value)
         assert "evil.com" in err
         assert "allowed.example" not in err.split("not in")[0]
 
@@ -100,47 +102,43 @@ class TestGraphqlEndpoints:
     """M2: do_graphql_endpoints must return cleanly (no output) for a secrets
     file with zero CLD_GRAPHQL_URL_* aliases, or none at all."""
 
-    def _endpoints(self, monkeypatch, secrets: Path, capsys) -> str:
-        monkeypatch.setattr(broker, "resolve_secrets_env_file", lambda repo, stage: _secrets_at(secrets))
-        broker.do_graphql_endpoints(broker.Scope("a.t1.test", "/repo"))
+    def _endpoints(self, secrets_path: Path, capsys) -> str:
+        graphql.do_graphql_endpoints(_request("/repo", secrets_=_secrets_at(secrets_path)))
         return capsys.readouterr().out
 
-    def test_empty_aliases_returns_cleanly(self, tmp_path, monkeypatch, capsys):
-        secrets = tmp_path / ".env"
-        secrets.write_text("SOME_OTHER_VAR=1\n")
-        assert self._endpoints(monkeypatch, secrets, capsys) == ""
+    def test_empty_aliases_returns_cleanly(self, tmp_path, capsys):
+        secrets_path = tmp_path / ".env"
+        secrets_path.write_text("SOME_OTHER_VAR=1\n")
+        assert self._endpoints(secrets_path, capsys) == ""
 
-    def test_missing_secrets_file_returns_cleanly(self, tmp_path, monkeypatch, capsys):
-        assert self._endpoints(monkeypatch, tmp_path / "does-not-exist.env", capsys) == ""
+    def test_missing_secrets_file_returns_cleanly(self, tmp_path, capsys):
+        assert self._endpoints(tmp_path / "does-not-exist.env", capsys) == ""
 
-    def test_lists_configured_aliases(self, tmp_path, monkeypatch, capsys):
-        secrets = tmp_path / ".env"
-        secrets.write_text(
+    def test_lists_configured_aliases(self, tmp_path, capsys):
+        secrets_path = tmp_path / ".env"
+        secrets_path.write_text(
             "CLD_GRAPHQL_URL_DEV=http://dev.internal/graphql\n"
             "CLD_GRAPHQL_URL_STAGING_EU=http://staging.internal/graphql\n"
         )
-        assert set(self._endpoints(monkeypatch, secrets, capsys).split()) == {"dev", "staging-eu"}
+        assert set(self._endpoints(secrets_path, capsys).split()) == {"dev", "staging-eu"}
 
 
 class TestResolveTargetAlias:
-    def test_alias_url_and_credentials_come_from_the_env_file(self, tmp_path, monkeypatch):
-        secrets = tmp_path / ".env"
-        secrets.write_text(
+    def test_alias_url_and_credentials_come_from_the_env_file(self, tmp_path):
+        secrets_path = tmp_path / ".env"
+        secrets_path.write_text(
             "CLD_GRAPHQL_URL_STAGING_EU=https://staging/graphql\n"
             "CLD_GRAPHQL_AUTH_STAGING_EU='Bearer abc'\n"
             'CLD_GRAPHQL_COOKIE_STAGING_EU="session=1; x=2"\n'
         )
-        monkeypatch.setattr(broker, "resolve_secrets_env_file", lambda repo, stage: _secrets_at(secrets))
-        ctx = broker.Scope("a.t1.test", "/repo")
-        assert broker.resolve_target(ctx, "staging-eu") == ("https://staging/graphql", "Bearer abc", "session=1; x=2")
+        req = _request("/repo", secrets_=_secrets_at(secrets_path))
+        assert graphql.resolve_target(req, "staging-eu") == ("https://staging/graphql", "Bearer abc", "session=1; x=2")
 
-    def test_unknown_alias_denied(self, tmp_path, monkeypatch, capsys):
-        monkeypatch.setattr(broker, "resolve_secrets_env_file",
-                            lambda repo, stage: _secrets_at(tmp_path / ".env"))
-        with pytest.raises(SystemExit) as excinfo:
-            broker.resolve_target(broker.Scope("a.t1.test", "/repo"), "nope")
-        assert _exit_code(excinfo) == 3
-        assert "CLD_GRAPHQL_URL_NOPE" in capsys.readouterr().err
+    def test_unknown_alias_denied(self, tmp_path):
+        req = _request("/repo", secrets_=_secrets_at(tmp_path / ".env"))
+        with pytest.raises(Denied) as excinfo:
+            graphql.resolve_target(req, "nope")
+        assert "CLD_GRAPHQL_URL_NOPE" in str(excinfo.value)
 
 
 class TestResolveTargetLocal:
@@ -151,25 +149,26 @@ class TestResolveTargetLocal:
 
     @pytest.fixture(autouse=True)
     def fakebin(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(broker, "resolve_graphql_config", lambda repo: broker.GraphqlConfig("serve", "8000", "/graphql"))
+        monkeypatch.setattr(graphql, "resolve_graphql_config",
+                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
         return _fakebin(tmp_path, monkeypatch, docker='[ "$1" = port ] && echo "172.17.0.1:32768"\n')
 
-    def _resolve(self, monkeypatch, secrets: Path) -> tuple[str, str, str]:
-        monkeypatch.setattr(broker, "resolve_secrets_env_file", lambda repo, stage: _secrets_at(secrets))
-        return broker.resolve_target(broker.Scope("a.t1.test", "/repo"), "local")
+    def _resolve(self, secrets_path: Path) -> tuple[str, str, str]:
+        req = _request("/repo", secrets_=_secrets_at(secrets_path))
+        return graphql.resolve_target(req, "local")
 
-    def test_credentials_come_from_the_env_file(self, tmp_path, monkeypatch):
-        secrets = tmp_path / ".env"
-        secrets.write_text("CLD_GRAPHQL_AUTH_LOCAL='Bearer abc'\nCLD_GRAPHQL_COOKIE_LOCAL=sid=1\n")
-        assert self._resolve(monkeypatch, secrets) == ("http://172.17.0.1:32768/graphql", "Bearer abc", "sid=1")
+    def test_credentials_come_from_the_env_file(self, tmp_path):
+        secrets_path = tmp_path / ".env"
+        secrets_path.write_text("CLD_GRAPHQL_AUTH_LOCAL='Bearer abc'\nCLD_GRAPHQL_COOKIE_LOCAL=sid=1\n")
+        assert self._resolve(secrets_path) == ("http://172.17.0.1:32768/graphql", "Bearer abc", "sid=1")
 
-    def test_anonymous_without_credentials(self, tmp_path, monkeypatch):
-        assert self._resolve(monkeypatch, tmp_path / "missing.env") == ("http://172.17.0.1:32768/graphql", "", "")
+    def test_anonymous_without_credentials(self, tmp_path):
+        assert self._resolve(tmp_path / "missing.env") == ("http://172.17.0.1:32768/graphql", "", "")
 
 
 class TestGraphqlStatusStale:
     """M5: do_graphql_status's 6th field (stale) compares the container's own
-    served revision (REVISION env) against the session's current jj tip, as
+    served revision (REVISION env) against the caller's current jj tip, as
     LabelCaller.revision resolves it.
     The stubbed `docker port` returns nothing, keeping the server in the
     'starting' state -- still enough to exercise the stale computation, which
@@ -202,11 +201,13 @@ esac
 echo "${FAKE_TIP:-}"
 """)
 
-    def _status(self, monkeypatch, tmp_path, capsys, **env) -> list:
+    def _status(self, monkeypatch, tmp_path, capsys, **env) -> list[str]:
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        tip = broker.LabelCaller("a.t1.test", "task-agent", str(tmp_path)).revision(str(tmp_path))
-        broker.do_graphql_status(broker.Scope("a.t1.test", str(tmp_path)), tip)
+        label_caller = caller.LabelCaller("a.t1.test", "task-agent", str(tmp_path))
+        tip = label_caller.revision(str(tmp_path))
+        req = _request(str(tmp_path), revision=tip, caller_=label_caller)
+        assert graphql.do_graphql_status(req) == 0
         return capsys.readouterr().out.rstrip("\n").split("\t")
 
     def test_matching_revision_is_not_stale(self, monkeypatch, tmp_path, capsys):
@@ -242,10 +243,10 @@ class TestGraphqlStartRepoMismatch:
 
     @pytest.fixture(autouse=True)
     def fakebin(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(broker, "sweep_gql_orphans", lambda: None)
-        monkeypatch.setattr(broker, "resolve_graphql_context", lambda repo: (
-            broker.Secrets("/none/.env", ".", None, None), broker.GraphqlConfig("serve", "8000", "/graphql")))
-        monkeypatch.setattr(broker, "do_graphql_status", lambda scope, tip: print("STATUS_CALLED"))
+        monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
+        monkeypatch.setattr(graphql, "resolve_graphql_config",
+                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
+        monkeypatch.setattr(graphql, "do_graphql_status", lambda req: print("STATUS_CALLED"))
         return _fakebin(tmp_path, monkeypatch, docker="""
 [ "$1" = inspect ] || exit 1
 shift
@@ -262,16 +263,15 @@ esac
 
     def _start(self, monkeypatch, repo: str, gql_repo: str) -> None:
         monkeypatch.setenv("FAKE_GQL_REPO", gql_repo)
-        broker.do_graphql_start(broker.Scope("t.x", repo), "rev", "")
+        req = _request(repo, session="t.x", revision="rev", secrets_=_NO_SECRETS)
+        graphql.do_graphql_start(req)
 
     def test_cross_repo_reuse_refused_naming_the_running_repo(self, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as excinfo:
+        with pytest.raises(Denied) as excinfo:
             self._start(monkeypatch, repo="/repos/b", gql_repo="/repos/a")
-        assert _exit_code(excinfo) == 3
         out, err = capsys.readouterr()
-        assert "denied" in err
-        assert "/repos/a" in err
-        assert "graphql stop" in err
+        assert "/repos/a" in str(excinfo.value)
+        assert "graphql stop" in str(excinfo.value)
         assert "STATUS_CALLED" not in out
 
     def test_same_repo_reuse_stays_idempotent(self, monkeypatch, capsys):
@@ -288,33 +288,29 @@ class TestGraphqlLogs:
     """`logs` with no server is a clear broker message, not docker's raw
     "No such container" error."""
 
-    def _logs(self, tmp_path, monkeypatch, exists: bool) -> None:
+    def _logs(self, tmp_path, monkeypatch, exists: bool) -> int:
         _fakebin(tmp_path, monkeypatch, docker=f"""
 case "$1" in
   inspect) exit {0 if exists else 1} ;;
   logs) echo "server line" ;;
 esac
 """)
-        broker.action_graphql(broker.CliCaller("a.t1.test", "/repo", "@"), ["logs", "5"])
+        return _op("logs")(_request("/repo", args=["5"]))
 
     def test_no_server(self, tmp_path, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as excinfo:
+        with pytest.raises(Denied) as excinfo:
             self._logs(tmp_path, monkeypatch, exists=False)
-        assert _exit_code(excinfo) == 3
-        out, err = capsys.readouterr()
-        assert "no graphql server for a.t1.test" in err
-        assert out == ""
+        assert "no graphql server for a.t1.test" in str(excinfo.value)
+        assert capsys.readouterr().out == ""
 
     def test_running_server(self, tmp_path, monkeypatch, capsysbinary):
-        with pytest.raises(SystemExit) as excinfo:
-            self._logs(tmp_path, monkeypatch, exists=True)
-        assert _exit_code(excinfo) == 0
+        assert self._logs(tmp_path, monkeypatch, exists=True) == 0
         assert capsysbinary.readouterr().out == b"server line"
 
 
 class TestGraphqlQuery:
     """do_graphql_query builds the body with json.dumps and returns the
-    response body followed by a newline; a non-2xx status exits 1."""
+    response body followed by a newline; a non-2xx status returns 1."""
 
     @pytest.fixture
     def sent(self, monkeypatch):
@@ -324,35 +320,33 @@ class TestGraphqlQuery:
             sent.update(url=url, body=body, headers=headers)
             return sent.get("status", 200), body
 
-        monkeypatch.setattr(broker, "resolve_target", lambda scope, target: ("http://stub/graphql", "Bearer t", ""))
-        monkeypatch.setattr(broker, "http_post", fake_post)
+        monkeypatch.setattr(graphql, "resolve_target", lambda req, target: ("http://stub/graphql", "Bearer t", ""))
+        monkeypatch.setattr(graphql, "http_post", fake_post)
         return sent
 
-    def _query(self, query="{ __typename }", variables=""):
-        broker.do_graphql_query(broker.Scope("a.t1.test", "/repo"), "local", query, variables)
+    def _query(self, query="{ __typename }", variables="") -> int:
+        return graphql.do_graphql_query(_request("/repo"), "local", query, variables)
 
     def test_body_reaches_the_request_and_response_is_returned(self, sent, capsys):
-        self._query()
+        assert self._query() == 0
         out = capsys.readouterr().out
         assert out.endswith("\n")
         assert json.loads(out) == {"query": "{ __typename }", "variables": {}}
         assert sent["headers"] == {"Content-Type": "application/json", "Authorization": "Bearer t"}
 
     def test_variables_are_merged_into_the_body(self, sent, capsys):
-        self._query("query T($n: String!) { __type(name: $n) { name } }", '{"n": "Query"}')
+        assert self._query("query T($n: String!) { __type(name: $n) { name } }", '{"n": "Query"}') == 0
         assert json.loads(capsys.readouterr().out)["variables"] == {"n": "Query"}
 
     def test_malformed_variables_denied(self, sent, capsys):
-        with pytest.raises(SystemExit) as excinfo:
+        with pytest.raises(BadRequest) as excinfo:
             self._query(variables="{nope")
-        assert _exit_code(excinfo) == 2
-        assert "malformed variables JSON" in capsys.readouterr().err
+        assert "malformed variables JSON" in str(excinfo.value)
+        assert "bad variables JSON" in capsys.readouterr().err
 
-    def test_non_2xx_exits_1_after_printing_the_body(self, sent, capsys):
+    def test_non_2xx_returns_1_after_printing_the_body(self, sent, capsys):
         sent["status"] = 502
-        with pytest.raises(SystemExit) as excinfo:
-            self._query()
-        assert _exit_code(excinfo) == 1
+        assert self._query() == 1
         out, err = capsys.readouterr()
         assert json.loads(out)["query"] == "{ __typename }"
         assert "HTTP 502" in err
@@ -393,27 +387,26 @@ class TestHttpPost:
     )
     def test_status_and_body(self, server, path, status):
         address, seen = server
-        assert broker.http_post(f"http://{address}{path}", b"{}", {}, 5) == (status, b"reply:{}")
+        assert graphql.http_post(f"http://{address}{path}", b"{}", {}, 5) == (status, b"reply:{}")
         assert seen["path"] == path
 
     def test_userinfo_becomes_basic_auth(self, server):
         address, seen = server
-        broker.http_post(f"http://user:p%40ss@{address}/graphql", b"{}", {}, 5)
+        graphql.http_post(f"http://user:p%40ss@{address}/graphql", b"{}", {}, 5)
         assert seen["auth"] == "Basic " + base64.b64encode(b"user:p@ss").decode()
 
     def test_transport_failure_is_none(self, capsys):
-        assert broker.http_post("http://127.0.0.1:1/graphql", b"{}", {}, 5) is None
+        assert graphql.http_post("http://127.0.0.1:1/graphql", b"{}", {}, 5) is None
         assert "graphql request failed" in capsys.readouterr().err
 
 
 class TestAliasNoFollow:
+    """The alias lookup never follows a symlink below the repo: the core reads the caller's
+    `.env` (stage=False for query/endpoints) before the op runs, and refuses the request."""
+
     @pytest.fixture(autouse=True)
     def _stage(self, stage):
         return stage
-
-    @pytest.fixture
-    def scope(self, repo) -> "broker.Scope":
-        return broker.Scope("a.t1.test", str(repo))
 
     @pytest.fixture
     def symlinked_env(self, repo, tmp_path) -> Path:
@@ -421,58 +414,56 @@ class TestAliasNoFollow:
         (repo / ".env").symlink_to(tmp_path / "outside.env")
         return repo / ".env"
 
-    def test_alias_query_reads_a_regular_env_without_staging_it(self, repo, scope, stage):
+    def _read(self, repo: Path) -> secrets.Secrets:
+        return secrets.resolve_secrets_env_file(str(repo), stage=False)
+
+    def test_alias_query_reads_a_regular_env_without_staging_it(self, repo, stage):
         (repo / ".env").write_text("CLD_GRAPHQL_URL_DEV=https://dev/graphql\nCLD_GRAPHQL_AUTH_DEV='Bearer abc'\n")
-        assert broker.resolve_target(scope, "dev") == ("https://dev/graphql", "Bearer abc", "")
+        read = self._read(repo)
         assert not stage.exists()
+        assert graphql.resolve_target(_request(str(repo), secrets_=read), "dev") == (
+            "https://dev/graphql", "Bearer abc", "")
 
     @pytest.mark.parametrize("target", ["dev", "local"], ids=["alias", "local"])
-    def test_symlinked_env_denied_naming_the_source(self, tmp_path, scope, symlinked_env, monkeypatch, capsys, target):
-        monkeypatch.setattr(broker, "resolve_graphql_config", lambda repo: broker.GraphqlConfig("serve", "8000", "/graphql"))
-        _fakebin(tmp_path, monkeypatch, docker='[ "$1" = port ] && echo "172.17.0.1:32768"\n')
-        with pytest.raises(SystemExit) as excinfo:
-            broker.resolve_target(scope, target)
-        assert _exit_code(excinfo) == 3
-        assert f"denied: secrets file {symlinked_env}: symlink at .env" in capsys.readouterr().err
+    def test_symlinked_env_denied_naming_the_source(self, repo, symlinked_env, target):
+        with pytest.raises(Denied) as excinfo:
+            self._read(repo)
+        assert f"denied: secrets file {symlinked_env}: symlink at .env" in str(excinfo.value)
 
-    def test_endpoints_denied_for_a_symlinked_env(self, scope, symlinked_env, capsys):
-        with pytest.raises(SystemExit) as excinfo:
-            broker.do_graphql_endpoints(scope)
-        assert _exit_code(excinfo) == 3
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert f"denied: secrets file {symlinked_env}: symlink at .env" in captured.err
+    def test_endpoints_denied_for_a_symlinked_env(self, repo, symlinked_env, capsys):
+        with pytest.raises(Denied) as excinfo:
+            self._read(repo)
+        assert capsys.readouterr().out == ""
+        assert f"denied: secrets file {symlinked_env}: symlink at .env" in str(excinfo.value)
 
-    def test_endpoints_lists_aliases_of_a_regular_env(self, repo, scope, capsys):
+    def test_endpoints_lists_aliases_of_a_regular_env(self, repo, capsys):
         (repo / ".env").write_text("CLD_GRAPHQL_URL_STAGING_EU=https://s/graphql\n")
-        broker.do_graphql_endpoints(scope)
+        graphql.do_graphql_endpoints(_request(str(repo), secrets_=self._read(repo)))
         assert capsys.readouterr().out == "staging-eu\n"
 
-    def test_endpoints_denied_for_a_symlinked_pyproject_dir(self, repo, scope, tmp_path, capsys):
+    def test_endpoints_denied_for_a_symlinked_pyproject_dir(self, repo, tmp_path):
         (tmp_path / "outside").mkdir()
         (tmp_path / "outside" / ".env").write_text("CLD_GRAPHQL_URL_DEV=http://stolen/graphql\n")
         (repo / "api").symlink_to(tmp_path / "outside")
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('pyproject_dir = "api"\n')
-        with pytest.raises(SystemExit) as excinfo:
-            broker.do_graphql_endpoints(scope)
-        assert _exit_code(excinfo) == 3
-        assert f"denied: secrets file {repo}/api/.env: " in capsys.readouterr().err
+        _write_cld_config(repo, 'pyproject_dir = "api"\n')
+        with pytest.raises(Denied) as excinfo:
+            self._read(repo)
+        assert f"denied: secrets file {repo}/api/.env: " in str(excinfo.value)
 
-    def test_fifo_env_denied_without_blocking(self, repo, scope):
+    def test_fifo_env_denied_without_blocking(self, repo):
         os.mkfifo(repo / ".env")
         outcome = []
 
         def run() -> None:
             try:
-                broker.resolve_target(scope, "dev")
-            except SystemExit as e:
-                outcome.append(e.code)
+                self._read(repo)
+            except Denied:
+                outcome.append(True)
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         thread.join(5)
-        assert outcome == [3]
+        assert outcome == [True]
 
 
 class TestGraphqlConfigChecks:
@@ -483,39 +474,36 @@ class TestGraphqlConfigChecks:
     @pytest.mark.parametrize("path", ["graphql", "//evil.example/graphql", "http://evil.example/x", "@evil.example",
                                       ":80/x", "evil.example/x", "?x=1"],
                              ids=["no-slash", "authority", "absolute-url", "userinfo", "port", "host", "query-only"])
-    def test_health_path_must_be_a_path_from_the_root(self, repo, capsys, path):
+    def test_health_path_must_be_a_path_from_the_root(self, repo, path):
         _write_cld_config(repo, f'graphql_health_path = "{path}"\n')
-        with pytest.raises(SystemExit) as excinfo:
-            broker.resolve_graphql_config(str(repo))
-        assert _exit_code(excinfo) == 3
-        assert "graphql_health_path" in capsys.readouterr().err
+        with pytest.raises(Denied) as excinfo:
+            graphql.resolve_graphql_config(str(repo))
+        assert "graphql_health_path" in str(excinfo.value)
 
     @pytest.mark.parametrize("path", ["/graphql", "/", "/a/b?x=1", "/health/"])
     def test_plain_health_paths_are_accepted(self, repo, path):
         _write_cld_config(repo, f'graphql_health_path = "{path}"\n')
-        assert broker.resolve_graphql_config(str(repo)).health_path == path
+        assert graphql.resolve_graphql_config(str(repo)).health_path == path
 
-    @pytest.mark.parametrize("port", ["0", "65536", "-1", "80;x", "8000 -p 22:22", "8 0", "\u0668\u0660", "0x50", "1e3"],
+    @pytest.mark.parametrize("port", ["0", "65536", "-1", "80;x", "8000 -p 22:22", "8 0", "٨٠", "0x50", "1e3"],
                              ids=["zero", "too-big", "negative", "semicolon", "extra-flag", "space", "arabic-digits",
                                   "hex", "float"])
-    def test_port_must_be_a_number_in_range(self, repo, capsys, port):
+    def test_port_must_be_a_number_in_range(self, repo, port):
         _write_cld_config(repo, f'graphql_port = "{port}"\n')
-        with pytest.raises(SystemExit) as excinfo:
-            broker.resolve_graphql_config(str(repo))
-        assert _exit_code(excinfo) == 3
-        assert "graphql_port" in capsys.readouterr().err
+        with pytest.raises(Denied) as excinfo:
+            graphql.resolve_graphql_config(str(repo))
+        assert "graphql_port" in str(excinfo.value)
 
     @pytest.mark.parametrize("port", ["1", "8000", "65535"])
     def test_ports_in_range_are_accepted(self, repo, port):
         _write_cld_config(repo, f'graphql_port = "{port}"\n')
-        assert broker.resolve_graphql_config(str(repo)).port == port
+        assert graphql.resolve_graphql_config(str(repo)).port == port
 
-    def test_a_bad_health_path_stops_local_before_any_request(self, repo, monkeypatch, capsys):
+    def test_a_bad_health_path_stops_local_before_any_request(self, repo, monkeypatch):
         _write_cld_config(repo, 'graphql_health_path = "//evil.example/x"\n')
-        monkeypatch.setattr(broker, "http_post", lambda *args: pytest.fail("a request was sent"))
-        with pytest.raises(SystemExit) as excinfo:
-            broker.resolve_target(broker.Scope("a.t1.test", str(repo)), "local")
-        assert _exit_code(excinfo) == 3
+        monkeypatch.setattr(graphql, "http_post", lambda *args: pytest.fail("a request was sent"))
+        with pytest.raises(Denied):
+            graphql.resolve_target(_request(str(repo), secrets_=_NO_SECRETS), "local")
 
     @pytest.mark.parametrize(
         "path,url",
@@ -525,7 +513,7 @@ class TestGraphqlConfigChecks:
         ids=["plain", "query-kept-fragment-dropped", "authority-ignored", "userinfo-is-path", "url-ignored"],
     )
     def test_the_url_keeps_its_host_whatever_the_path_is(self, path, url):
-        assert broker.local_url("127.0.0.1:9", path) == url
+        assert graphql.local_url("127.0.0.1:9", path) == url
 
 
 class TestGraphqlFailureMessages:
@@ -533,19 +521,18 @@ class TestGraphqlFailureMessages:
 
     ALIAS_URL = "https://deploy:hunter2@api.example/graphql"
 
-    def _query(self, monkeypatch, target: str, url: str) -> None:
-        monkeypatch.setattr(broker, "resolve_target", lambda scope, t: (url, "", ""))
-        broker.do_graphql_query(broker.Scope("a.t1.test", "/repo"), target, "{ __typename }")
+    def _query(self, target: str) -> int:
+        return graphql.do_graphql_query(_request("/repo"), target, "{ __typename }")
 
     @pytest.mark.parametrize("target,shown", [("prod", "'prod'"), ("local", "'local'"),
                                               ("https://u:pw@dev.example:8443/g?x=1", "'https://dev.example'")],
                              ids=["alias", "local", "raw-url"])
-    def test_connection_failure_names_the_target_without_userinfo(self, monkeypatch, capsys, target, shown):
-        monkeypatch.setattr(broker, "http_post", lambda *args: None)
-        with pytest.raises(SystemExit) as excinfo:
-            self._query(monkeypatch, target, self.ALIAS_URL)
-        assert _exit_code(excinfo) == 3
-        err = capsys.readouterr().err
+    def test_connection_failure_names_the_target_without_userinfo(self, monkeypatch, target, shown):
+        monkeypatch.setattr(graphql, "resolve_target", lambda req, t: (self.ALIAS_URL, "", ""))
+        monkeypatch.setattr(graphql, "http_post", lambda *args: None)
+        with pytest.raises(Denied) as excinfo:
+            self._query(target)
+        err = str(excinfo.value)
         assert f"graphql request to {shown} failed (connection error)" in err
         assert not any(secret in err for secret in ("hunter2", "deploy", "api.example", "pw@"))
 
@@ -553,18 +540,20 @@ class TestGraphqlFailureMessages:
                                      "https://deploy:hunter2@127.0.0.1:notaport/x", "gopher://deploy:hunter2@127.0.0.1/x"],
                              ids=["refused", "bad-port", "bad-scheme"])
     def test_transport_error_text_never_quotes_the_url(self, capsys, url):
-        assert broker.http_post(url, b"{}", {}, 2) is None
+        assert graphql.http_post(url, b"{}", {}, 2) is None
         err = capsys.readouterr().err
         assert err.startswith("[cld-broker] graphql request failed: ")
         assert not any(secret in err for secret in ("hunter2", "deploy", "notaport", "gopher"))
 
 
 class TestGraphqlSweepRoute:
-    """`cld-brokerctl.sh graphql-sweep` runs the broker's own sweep, so a repo whose store fails the
-    host jj guard is not touched by it."""
+    """`graphql sweep` is the host-only op `cld-brokerctl.sh graphql-sweep` runs, so a repo whose
+    store fails the host jj guard is not touched by it."""
 
     @pytest.fixture
-    def run(self, tmp_path, monkeypatch):
+    def run(self, tmp_path, monkeypatch, conf):
+        conf["REQUEST_LOG"] = str(tmp_path / "requests.log")
+        monkeypatch.setattr(core, "REGISTRY", {"graphql": graphql.ACTION})
         monkeypatch.setenv("FAKE_JJ_LOG", str(tmp_path / "jj.log"))
         monkeypatch.setenv("FAKE_DOCKER_LOG", str(tmp_path / "docker.log"))
         _fakebin(tmp_path, monkeypatch, jj=_FAKE_JJ_VERSION + 'printf "%s\\n" "$*" >> "$FAKE_JJ_LOG"\n', docker="""
@@ -579,33 +568,30 @@ case "$1" in
   rm) echo "$*" >> "$FAKE_DOCKER_LOG" ;;
 esac
 """)
+        monkeypatch.setenv("FAKE_GQL_REPO", str(tmp_path / "repo"))
 
-        def go(repo: Path) -> subprocess.CompletedProcess:
-            env = dict(os.environ, CLD_BROKER_CONF="/nonexistent", FAKE_GQL_REPO=str(repo))
-            env.pop("SSH_ORIGINAL_COMMAND", None)
-            return subprocess.run([sys.executable, str(BROKER_PY), "graphql-sweep"], capture_output=True, text=True,
-                                  env=env, cwd=tmp_path)
+        def go(repo: Path) -> int:
+            return core.handle(["-C", str(repo), "graphql", "sweep"], {}, io.BytesIO(b""))
         return go
 
-    def test_reaps_and_forgets_through_the_guarded_jj(self, tmp_path, repo, run):
-        result = run(repo)
-        assert result.returncode == 0, result.stderr
-        assert "reaping orphaned graphql server cld_gql_cld_gone (session cld_gone gone)" in result.stdout
+    def test_reaps_and_forgets_through_the_guarded_jj(self, tmp_path, repo, run, capsys):
+        assert run(repo) == 0
+        assert "reaping orphaned graphql server cld_gql_cld_gone (session cld_gone gone)" in capsys.readouterr().out
         assert (tmp_path / "docker.log").read_text() == "rm -f cld_gql_cld_gone\n"
         assert (tmp_path / "jj.log").read_text().splitlines() == [
             f"-R {repo} --ignore-working-copy workspace forget gql-cld_gone"]
 
-    def test_a_refused_store_is_reaped_but_never_given_to_jj(self, tmp_path, repo, run):
+    def test_a_refused_store_is_reaped_but_never_given_to_jj(self, tmp_path, repo, run, capsys):
         _break_commondir_redirect(repo)
-        result = run(repo)
-        assert result.returncode == 0, result.stderr
+        assert run(repo) == 0
+        err = capsys.readouterr().err
         assert (tmp_path / "docker.log").exists()
-        assert "workspace gql-cld_gone not forgotten: denied: " in result.stderr
+        assert "workspace gql-cld_gone not forgotten: denied: " in err
         assert not (tmp_path / "jj.log").exists()
 
     def test_the_default_sweep_is_silent(self, monkeypatch, capsys):
-        monkeypatch.setattr(broker, "_capture", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b""))
-        broker.sweep_gql_orphans()
+        monkeypatch.setattr(host, "capture", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b""))
+        graphql.sweep_gql_orphans()
         assert capsys.readouterr().out == ""
 
 
@@ -614,17 +600,18 @@ class TestGraphqlStartLeftover:
 
     def test_the_workspace_is_forgotten_in_the_label_repo(self, tmp_path, monkeypatch):
         forgotten = []
-        monkeypatch.setattr(broker, "sweep_gql_orphans", lambda: None)
-        monkeypatch.setattr(broker, "resolve_graphql_context", lambda repo: (
-            broker.Secrets("/none/.env", ".", None, None), broker.GraphqlConfig("serve", "8000", "/graphql")))
-        monkeypatch.setattr(broker, "_forget_workspace", lambda repo, workspace: forgotten.append((repo, workspace)))
-        monkeypatch.setattr(broker, "_label", lambda container, key: "/repos/a")
-        monkeypatch.setattr(broker, "_rm_container", lambda name: None)
-        monkeypatch.setattr(broker, "resolve_graphql_bind", lambda: "127.0.0.1")
-        monkeypatch.setattr(broker, "_out_strict", lambda *argv, **kwargs: "false" if "{{.State.Running}}" in argv else "")
+        monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
+        monkeypatch.setattr(graphql, "resolve_graphql_config",
+                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
+        monkeypatch.setattr(graphql.store, "forget_workspace", lambda repo, workspace: forgotten.append((repo, workspace)))
+        monkeypatch.setattr(graphql.host, "label", lambda container, key: "/repos/a")
+        monkeypatch.setattr(graphql.host, "rm_container", lambda name: None)
+        monkeypatch.setattr(graphql, "resolve_graphql_bind", lambda: "127.0.0.1")
+        monkeypatch.setattr(graphql.host, "out_strict",
+                            lambda *argv, **kwargs: "false" if "{{.State.Running}}" in argv else "")
         _fakebin(tmp_path, monkeypatch, docker="exit 0\n")
-        with pytest.raises(SystemExit):
-            broker.do_graphql_start(broker.Scope("t.x", "/repos/b"), "rev", "")
+        with pytest.raises(Denied):
+            graphql.do_graphql_start(_request("/repos/b", session="t.x", revision="rev", secrets_=_NO_SECRETS))
         assert forgotten == [("/repos/a", "gql-t.x")]
 
 
@@ -636,10 +623,10 @@ class TestGraphqlSecretMounts:
         return stage
 
     def test_graphql_start_mounts_only_the_copy(self, repo, stage, docker_log):
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('graphql_command = "serve"\n')
+        _write_cld_config(repo, 'graphql_command = "serve"\n')
         (repo / ".env").write_text("A=1\n")
-        broker.do_graphql_start(broker.Scope("t.x", str(repo)), "rev", "")
+        read = secrets.resolve_secrets_env_file(str(repo))
+        graphql.do_graphql_start(_request(str(repo), session="t.x", revision="rev", secrets_=read))
         args = docker_log.read_text().splitlines()
         mount = next(spec for spec in _mount_specs(args) if "dst=/secrets/.env" in spec)
         copy = Path(mount.split(",")[1].removeprefix("src="))
@@ -649,12 +636,11 @@ class TestGraphqlSecretMounts:
         assert not any(str(repo / ".env") in arg for arg in args)
 
     def test_graphql_start_refuses_a_symlinked_env_before_docker_run(self, repo, tmp_path, docker_log):
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('graphql_command = "serve"\n')
+        _write_cld_config(repo, 'graphql_command = "serve"\n')
         (tmp_path / "outside.env").write_text("A=1\n")
         (repo / ".env").symlink_to(tmp_path / "outside.env")
         with pytest.raises(Denied) as excinfo:
-            broker.do_graphql_start(broker.Scope("t.x", str(repo)), "rev", "")
+            secrets.resolve_secrets_env_file(str(repo))
         assert "denied: secrets file" in str(excinfo.value)
         assert not docker_log.exists()
 
@@ -663,9 +649,10 @@ class TestGraphqlStoreRefusal:
     """A refused store stops graphql start before docker run."""
 
     def test_refused_before_docker_run(self, repo, stage, docker_log):
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('graphql_command = "serve"\n')
+        _write_cld_config(repo, 'graphql_command = "serve"\n')
         (repo / ".git" / "commondir").write_text("../elsewhere")
+        read = secrets.resolve_secrets_env_file(str(repo))
         with pytest.raises(Denied):
-            broker.do_graphql_start(broker.Scope("t.x", str(repo)), "rev", "")
+            graphql.do_graphql_start(_request(str(repo), session="t.x", revision="rev", secrets_=read))
         assert not docker_log.exists()
+
