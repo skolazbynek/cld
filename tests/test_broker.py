@@ -260,6 +260,26 @@ class TestBrokerJobOps:
         assert (result.returncode, result.stdout) == (3, "out")
 
 
+class TestWireAndEndpoint:
+    """Case 9: the body carries no session and the endpoint must name a user."""
+
+    def test_wire_and_endpoint(self, configured, monkeypatch):
+        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "me@host:2222")
+        with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
+            broker.run_action("graphql", "start", repo="lide")
+        cmd = run.call_args[0][0]
+        body = json.loads(run.call_args.kwargs["input"])
+        assert "me@host" in cmd
+        assert "-p" in cmd and cmd[cmd.index("-p") + 1] == "2222"
+        assert cmd[-2:] == ["--", "request"]
+        assert body == {"v": 1, "action": "graphql", "repo": "lide", "args": ["start"]}
+        assert "a.t1.cld" not in " ".join(cmd)
+        assert "a.t1.cld" not in run.call_args.kwargs["input"]
+
+        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "host:2222")
+        assert broker.broker_available() is False
+
+
 class TestListRegisteredRepos:
     def test_parses_the_mounted_column(self, configured):
         out = "lide-api\t/h/lide-api\tyes\ndeps\t/h/deps\tno\n"
