@@ -246,6 +246,8 @@ def parse_options(args: list[str], spec: OptionSpec) -> tuple[list[str], dict[st
 
 
 def _add_value(values: dict[str, list[str]], spec: OptionSpec, field: str, value: str) -> None:
+    if value == "--":
+        raise BadRequest("denied: '--' is not accepted")
     if field in values and field not in spec.repeatable:
         raise BadRequest(f"denied: {field} is given twice")
     values.setdefault(field, []).append(value)

@@ -77,13 +77,21 @@ def load_conf() -> None:
 def capture(argv: Sequence[str], stderr: int | None = subprocess.DEVNULL,
             cwd: str | None = None, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run *argv* with stdout captured, in the environment *env* (default: the broker's own).
-    A missing binary is exit 127, as in a shell."""
+    A missing binary is exit 127, as in a shell. ``stderr=None`` captures the child's stderr
+    and relays it through ``sys.stderr``, which the core masks; letting the child inherit
+    fd 2 would bypass masking."""
+    relay = stderr is None
     try:
-        return subprocess.run(argv, stdout=subprocess.PIPE, stderr=stderr, cwd=cwd, env=env)
+        result = subprocess.run(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE if relay else stderr, cwd=cwd, env=env)
     except OSError as e:
-        if stderr is None:
+        if relay:
             print(f"{argv[0]}: {e.strerror}", file=sys.stderr)
         return subprocess.CompletedProcess(argv, 127, b"")
+    if relay and result.stderr:
+        sys.stderr.write(os.fsdecode(result.stderr))
+        sys.stderr.flush()
+    return result
 
 
 def text(result: subprocess.CompletedProcess[bytes]) -> str:

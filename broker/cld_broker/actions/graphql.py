@@ -229,7 +229,8 @@ def do_graphql_query(req: Request, target: str, query: str, variables: str = "")
         raise Denied(f"graphql request to '{shown}' failed (connection error)")
     status, data = response
 
-    output.cap_output(data, int(host.setting("GRAPHQL_OUTPUT_MAX_BYTES")), "head")
+    # Mask before capping: a literal that straddles the cut would otherwise leak its tail.
+    output.cap_output(req.masker.mask_bytes(data), int(host.setting("GRAPHQL_OUTPUT_MAX_BYTES")), "head")
     print()
 
     if not 200 <= status <= 299:
@@ -441,7 +442,9 @@ def _op_logs(req: Request) -> int:
         raise Denied(f"no graphql server for {req.caller.name} -- start one first (a failed start "
                      "already printed its last logs)")
     logs = host.capture(["docker", "logs", "--tail", tail, cname], stderr=subprocess.STDOUT)
-    output.cap_output(logs.stdout, int(host.setting("GRAPHQL_OUTPUT_MAX_BYTES")), "tail")
+    # Mask before capping: a literal that straddles the cut would otherwise leak its tail.
+    output.cap_output(req.masker.mask_bytes(logs.stdout),
+                      int(host.setting("GRAPHQL_OUTPUT_MAX_BYTES")), "tail")
     return logs.returncode
 
 
@@ -452,7 +455,8 @@ def _op_query(req: Request) -> int:
 
 
 def _op_introspect(req: Request) -> int:
-    return do_graphql_query(req, req.args[0] if req.args else "local", _GRAPHQL_INTROSPECTION_QUERY)
+    return do_graphql_query(req, req.args[0] if req.args and req.args[0] else "local",
+                            _GRAPHQL_INTROSPECTION_QUERY)
 
 
 def _op_endpoints(req: Request) -> int:

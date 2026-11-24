@@ -67,7 +67,9 @@ class Masker:
         return self._pattern
 
     def mask_text(self, text: str) -> str:
-        return self._literal_pattern().sub(_LITERAL_MARK, mask_line(text))
+        # Literals first: a .env URL has to be replaced whole, before a fixed pattern
+        # rewrites only its userinfo and leaves the host and database name visible.
+        return mask_line(self._literal_pattern().sub(_LITERAL_MARK, text))
 
     def mask_bytes(self, data: bytes) -> bytes:
         return self.mask_text(data.decode(errors="surrogateescape")).encode(errors="surrogateescape")
@@ -137,8 +139,11 @@ def masked_streams(masker: Masker) -> Iterator[None]:
     try:
         yield
     finally:
-        for stream in (sys.stdout, sys.stderr):
-            stream.flush()
+        try:
+            for stream in (sys.stdout, sys.stderr):
+                stream.flush()
+        except (BrokenPipeError, OSError):
+            pass  # the client is gone; handle must still return and restore the streams
         sys.stdout, sys.stderr = original_out, original_err
 
 
@@ -185,16 +190,22 @@ def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out) -> None:
 
 
 def _install_signals(proc: subprocess.Popen[bytes]) -> dict[int, object]:
-    """Stop the child on SIGHUP/SIGTERM; only the main thread may install handlers."""
+    """Stop the child on SIGHUP/SIGTERM; only the main thread may install handlers.
+
+    The handler only signals: it runs on the main thread, which is inside Popen.wait()
+    holding the waitpid lock, so waiting here would deadlock. A daemon timer escalates
+    to SIGKILL if the child ignores SIGTERM, and the main wait then writes the request log."""
     if threading.current_thread() is not threading.main_thread():
         return {}
     previous: dict[int, object] = {}
 
     def stopping(signum: int, frame: object) -> None:
-        _stop_child(proc)
-        for signal_number, handler in previous.items():
-            signal.signal(signal_number, handler)  # type: ignore[arg-type]
-        signal.raise_signal(signum)
+        if proc.returncode is not None:
+            return
+        proc.terminate()
+        timer = threading.Timer(10, proc.kill)
+        timer.daemon = True
+        timer.start()
 
     for signal_number in (signal.SIGHUP, signal.SIGTERM):
         previous[signal_number] = signal.signal(signal_number, stopping)

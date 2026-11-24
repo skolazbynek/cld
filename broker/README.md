@@ -169,14 +169,14 @@ Add the module to `_MODULES` in `cld_broker/actions/__init__.py`; nothing is
 discovered. An op receives the `Request` and returns an `int`:
 
 ```python
-ACTION = (Action("lint", {"": Op(run=lint, kinds=frozenset({"ticket", "host"}),
-                                repo="mounted", revision="required",
-                                secrets="staged")}),)
-
 def lint(req: Request) -> int:
     image = host.setting("LINT_IMAGE") or "runlint:latest"
     return output.run_child(["docker", "run", "--rm", *runner.store_container_args(req.repo, image),
                              *req.secrets.mount_args(), image, *req.args])
+
+ACTION = (Action("lint", {"": Op(run=lint, kinds=frozenset({"ticket", "host"}),
+                             repo="mounted", revision="required",
+                             secrets="staged")}),)
 ```
 
 An op never calls `sys.exit`, `os.exec*`, `os.chdir` or writes `os.environ`;

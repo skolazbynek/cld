@@ -203,7 +203,7 @@ class TestJobStartArgv:
     @pytest.mark.parametrize(
         "argv,message",
         [(["@a", "--", "/etc/passwd"], "'--' is not accepted"),
-         (["@a", "-p", "--"], "-r <revision> is required"),
+         (["@a", "-p", "--"], "'--' is not accepted"),
          (["@a", "--shared-anchor"], "--shared-anchor"),
          (["@a", "--shared-anchor=1"], "--shared-anchor"),
          (["@a", "--no-detach"], "--no-detach"),

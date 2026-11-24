@@ -163,8 +163,22 @@ def _read_authorized(authorized: Path) -> list[str]:
 
 
 def register(cfg: Config, session: str) -> Path:
-    """Generate this session's key and replace its managed authorized_keys line."""
+    """Generate this session's key and replace its managed authorized_keys line.
+
+    ``ssh-keygen`` failures and filesystem errors surface as ``BrokerKeyError``, so the
+    launch can log them and continue without the broker; a bad session name stays a
+    ``ValueError``.
+    """
     _check_session(session)
+    try:
+        return _register(cfg, session)
+    except BrokerKeyError:
+        raise
+    except (subprocess.CalledProcessError, OSError) as e:
+        raise BrokerKeyError(f"cannot register a broker key for {session}: {e}") from e
+
+
+def _register(cfg: Config, session: str) -> Path:
     broker_dir, authorized = _broker_paths(cfg)
     session_dir = broker_dir / "sessions" / session
     session_dir.mkdir(parents=True, exist_ok=True)

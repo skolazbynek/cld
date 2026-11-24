@@ -106,8 +106,13 @@ _TOML_KEYS = {
 
 
 # Keys only the user config may set: a repo's .cld/config.toml can be an agent
-# commit, and these name host paths that get mounted into containers.
-_USER_ONLY_KEYS = {"home_mounts_always", "home_mounts_devcontainer"}
+# commit, and these name host paths that get mounted into containers or that the
+# launcher rewrites (broker_dir holds private keys and authorized_keys).
+_USER_ONLY_KEYS = {"home_mounts_always", "home_mounts_devcontainer", "broker_dir"}
+
+# The same keys must not reach Config through a repo's .env either: _load_dotenv
+# exports it into CLD_*, which would otherwise win over the user config.
+_ENV_USER_ONLY_KEYS = frozenset({"CLD_BROKER_DIR"})
 
 
 _DEFAULT_CONFIG_TEMPLATE = Path(__file__).parent / "config.default.toml"
@@ -190,8 +195,11 @@ def _load_toml(path: Path, user_layer: bool = False) -> dict:
     return known
 
 
-def _load_dotenv(path: Path | None = None) -> None:
+def _load_dotenv(path: Path | None = None, exclude: frozenset[str] = frozenset()) -> None:
     """Read a .env file and inject its variables into ``os.environ``.
+
+    ``exclude`` names the variables a repo's .env must not set: user-only keys
+    would otherwise override the user config through the ``CLD_*`` lookup.
 
     Limitations: does not handle quoted values, ``export`` prefix, or escape
     sequences. Values are split on the first ``=`` and stripped of surrounding
@@ -205,7 +213,7 @@ def _load_dotenv(path: Path | None = None) -> None:
         if not line or line.startswith("#"):
             continue
         key, _, value = line.partition("=")
-        if key:
+        if key and key.strip() not in exclude:
             os.environ[key.strip()] = value.strip()
 
 
@@ -333,7 +341,7 @@ class Config:
         project_config: Path | None = None,
     ) -> "Config":
         """Build a ``Config`` layering: defaults < user TOML < project TOML < .env < CLD_* env."""
-        _load_dotenv(dotenv)
+        _load_dotenv(dotenv, exclude=_ENV_USER_ONLY_KEYS)
         layered: dict = {}
         up = user_config if user_config is not None else _user_config_path()
         _ensure_user_config(up)

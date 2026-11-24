@@ -65,10 +65,6 @@ def _run(req: Request, op: str, args: list[str], *, cwd: str | None = None) -> i
 
 
 def _start(req: Request) -> int:
-    # A listed value option consumes the next token whatever it looks like, `--` included;
-    # the old broker refused that token before parsing, so refuse it here now that it is a value.
-    if any("--" in values for values in req.options.values()):
-        raise BadRequest("denied: '--' is not accepted")
     for arg in req.args:
         if not arg.startswith("@"):
             raise BadRequest(f"denied: prompt ref '{arg}' must be an @ref, not a path")

@@ -15,6 +15,7 @@ def _clear_env(monkeypatch):
         "CLD_AGENT_TIMEOUT", "CLD_POLL_INTERVAL", "CLD_DEBUG",
         "CLD_MAILBOX_ROOT", "CLD_AGENT_MAX_TURNS", "CLD_AGENT_KICKOFF_PERSONA",
         "CLD_MAX_TASK_AGENTS", "CLD_PEER_ABSOLUTE_LIMIT", "CLD_ROOT_ASK_LIMIT",
+        "CLD_BROKER_DIR",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -55,6 +56,14 @@ class TestTomlLayering:
         dotenv = _write(tmp_path / ".env", "CLD_BASE_IMAGE=dotenv-base\n")
         cfg = Config.from_env(dotenv=dotenv, user_config=tmp_path / "u", project_config=proj)
         assert cfg.base_image == "dotenv-base"
+
+    def test_broker_dir_is_user_only(self, tmp_path):
+        """A repo's config.toml and .env must not pick the directory the launcher rewrites."""
+        user = _write(tmp_path / "user.toml", 'broker_dir = "/user/broker"\n')
+        proj = _write(tmp_path / ".cld/config.toml", 'broker_dir = "/repo/broker"\n')
+        dotenv = _write(tmp_path / ".env", "CLD_BROKER_DIR=/repo/dotenv-broker\n")
+        cfg = Config.from_env(dotenv=dotenv, user_config=user, project_config=proj)
+        assert cfg.broker_dir == "/user/broker"
 
     def test_missing_files_use_defaults(self, tmp_path):
         cfg = Config.from_env(user_config=tmp_path / "u", project_config=tmp_path / "p")
