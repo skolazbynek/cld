@@ -94,7 +94,9 @@ def logs_stub(ctx: typer.Context):
 # --- Broker dispatch ----------------------------------------------------------
 
 
-def _dispatch_task_agent_to_broker(cfg: Config, op: str, extra_args: list[str]) -> None:
+def _dispatch_task_agent_to_broker(
+    cfg: Config, op: str, extra_args: list[str], repo: str = "",
+) -> None:
     """Delegate a `cld task-agent <op>` to the host broker.
 
     Spawning happens host-side for the repo `start`'s `--repo` names (a mounted one, or
@@ -106,21 +108,21 @@ def _dispatch_task_agent_to_broker(cfg: Config, op: str, extra_args: list[str]) 
     if not broker_available():
         typer.echo(
             "Error: the host broker is not configured for this container, so `cld task-agent` "
-            "cannot reach the host. Set `broker_key` (and `broker_known_hosts`) "
-            "in cld config and restart this container. Reading the fleet still works without it: "
+            "cannot reach the host. Set `broker_dir` in the host cld config "
+            "and recreate this container. Reading the fleet still works without it: "
             "the messenger's fleet_digest()/read_mailbox() tools and `cld task-agent "
             "transcript` all read the mounted mailbox.",
             err=True,
         )
         raise typer.Exit(1)
     log.info("Delegating `cld task-agent %s` to host broker", op)
-    raise typer.Exit(broker_task_agent_op(op, extra_args))
+    raise typer.Exit(broker_task_agent_op(op, extra_args, repo=repo))
 
 
 def _task_agent_start_argv(
     refs: list[str], name: str, prompt: str,
     branch: str, model: str, revision: str, peer: list[str],
-    shared_anchor: bool = False, repo: str = "",
+    shared_anchor: bool = False,
 ) -> list[str]:
     """Rebuild `start`'s argv for the broker, which re-parses it host-side.
 
@@ -133,10 +135,9 @@ def _task_agent_start_argv(
     among the folded files: host-side the positionals compose first and `-p` is
     appended last, so every local file lands after every `@ref` no matter where it was
     typed. The broker refuses a bare path for the same reason
-    (docs/design-prompt-chaining.md §4). *repo* leads as `--repo <name>`, where the
-    broker consumes it.
+    (docs/design-prompt-chaining.md §4).
     """
-    argv: list[str] = ["--repo", repo] if repo else []
+    argv: list[str] = []
     bodies: list[str] = []
     for ref in refs:
         if ref.startswith("@"):
@@ -196,8 +197,8 @@ def task_agent_start(
     cfg = Config.from_env()
     setup_logging(cfg)
     _dispatch_task_agent_to_broker(cfg, "start", _task_agent_start_argv(
-        refs or [], name, prompt, branch, model, revision, peer, shared_anchor, repo,
-    ))
+        refs or [], name, prompt, branch, model, revision, peer, shared_anchor,
+    ), repo=repo)
 
 
 @task_agent_app.command("status")
@@ -279,8 +280,8 @@ def _job_op(
     if not broker_available():
         typer.echo(
             f"Error: the host broker is not configured for this container, so `cld {kind}` "
-            "cannot reach the host. Set `broker_key` (and `broker_known_hosts`) "
-            "in cld config and restart this container.",
+            "cannot reach the host. Set `broker_dir` in the host cld config "
+            "and recreate this container.",
             err=True,
         )
         raise typer.Exit(1)
@@ -477,22 +478,32 @@ app.add_typer(msg_app, name="msg")
 @_handle_errors
 def broker(
     ctx: typer.Context,
-    action: str = typer.Argument(..., help="Broker action: run-tests, list-containers, task-agent, graphql, run, chain"),
+    action: str = typer.Argument(
+        ..., help="Broker action: run-tests, list-containers, list-repos, task-agent, graphql, run, chain",
+    ),
 ):
     """Run a host-side action through the cld broker (docs/design-cld-broker.md).
 
     Everything after the action is forwarded verbatim as that action's argv, e.g.
-    `cld broker run-tests -k login -x tests/`. The broker decides what an action may
+    `cld broker run-tests -k login -x tests/`. A leading `--repo <name>` (or
+    `--repo=<name>`) names the target repo of a multi-repo container and travels as
+    the request's `repo` field, not as argv. The broker decides what an action may
     do; this is only the client.
     """
     if not broker_available():
         typer.echo(
-            "Error: the cld broker is not configured for this container. Set `broker_key` "
-            "(and `broker_known_hosts`) in cld config and restart this container.",
+            "Error: the cld broker is not configured for this container. Set `broker_dir` "
+            "in the host cld config and recreate this container.",
             err=True,
         )
         raise typer.Exit(1)
-    raise typer.Exit(run_action(action, *ctx.args).returncode)
+    args = list(ctx.args)
+    repo = ""
+    if args[:1] == ["--repo"] and len(args) >= 2:
+        repo, args = args[1], args[2:]
+    elif args[:1] and args[0].startswith("--repo="):
+        repo, args = args[0].split("=", 1)[1], args[1:]
+    raise typer.Exit(run_action(action, *args, repo=repo).returncode)
 
 
 # --- Config-only surfaces -----------------------------------------------------

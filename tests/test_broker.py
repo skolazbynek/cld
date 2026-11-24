@@ -1,6 +1,5 @@
 """Tests for the broker seam (local daemon on the host vs ssh to the cld broker)."""
 
-import base64
 import json
 import subprocess
 from unittest.mock import patch
@@ -16,17 +15,16 @@ def _cp(returncode=0, stdout="", stderr=""):
 
 @pytest.fixture
 def configured(monkeypatch):
-    """A container with an endpoint and a mounted key -- i.e. the broker is reachable."""
-    monkeypatch.setenv("CLD_BROKER_ENDPOINT", "host.docker.internal:2222")
+    """A container with an endpoint naming a user and a mounted key -- the broker is reachable."""
+    monkeypatch.setenv("CLD_BROKER_ENDPOINT", "me@host.docker.internal:2222")
     monkeypatch.setenv("SESSION_NAME", "a.t1.cld")
     with patch("cld.broker.Path.exists", return_value=True):
         yield
 
 
-def _argv_of(run_mock) -> list[str]:
-    """Decode the base64(NUL-joined) argv out of the ssh command the client built."""
-    payload = run_mock.call_args[0][0][-1].split(" ")[2]
-    return [a.decode() for a in base64.b64decode(payload).split(b"\0") if a]
+def _body_of(run_mock) -> dict:
+    """The JSON request body the client sent on stdin."""
+    return json.loads(run_mock.call_args.kwargs["input"])
 
 
 class TestListCldContainers:
@@ -47,8 +45,9 @@ class TestListCldContainers:
              patch("cld.broker.subprocess.run", return_value=lines) as run:
             out = broker.list_cld_containers("agent")
         assert run.call_args[0][0][0] == "ssh"
-        assert _argv_of(run) == ["agent"]                      # the kind filter
-        assert run.call_args[0][0][-1].startswith("list-containers a.t1.cld ")
+        assert _body_of(run)["action"] == "list-containers"
+        assert _body_of(run)["args"] == ["agent"]              # the kind filter
+        assert run.call_args[0][0][-2:] == ["--", "request"]
         assert out == [
             {"name": "a.t1.a", "kind": "agent", "repo": "/repo/a", "status": "running"},
             {"name": "t.lide-2600", "kind": "ticket", "repo": "/repo/b", "status": "stopped"},
@@ -72,13 +71,13 @@ class TestBrokerAvailable:
         assert broker.broker_available() is True
 
     def test_false_without_a_key(self, monkeypatch):
-        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "host.docker.internal:2222")
+        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "me@host.docker.internal:2222")
         with patch("cld.broker.Path.exists", return_value=False):
             assert broker.broker_available() is False
 
     def test_false_without_known_hosts(self, monkeypatch):
         """run_action always pins the host key, so a missing known_hosts is unusable."""
-        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "host.docker.internal:2222")
+        monkeypatch.setenv("CLD_BROKER_ENDPOINT", "me@host.docker.internal:2222")
         with patch("cld.broker.Path.exists", autospec=True,
                    side_effect=lambda self: str(self) == broker.KEY_MOUNT):
             assert broker.broker_available() is False
@@ -89,17 +88,6 @@ class TestBrokerAvailable:
             assert broker.broker_available() is False
 
 
-class TestEndpoint:
-    @pytest.mark.parametrize("endpoint,expected", [
-        ("host.docker.internal:2222", ("zet", "host.docker.internal", "2222")),
-        ("someone@myhost:2244", ("someone", "myhost", "2244")),
-        ("myhost", ("zet", "myhost", "2222")),
-    ])
-    def test_split(self, monkeypatch, endpoint, expected):
-        monkeypatch.setenv("CLD_BROKER_ENDPOINT", endpoint)
-        assert broker._endpoint() == expected
-
-
 class TestRunAction:
     def test_refuses_when_not_configured(self, monkeypatch):
         monkeypatch.delenv("CLD_BROKER_ENDPOINT", raising=False)
@@ -107,13 +95,6 @@ class TestRunAction:
             result = broker.run_action("run-tests", "-k", "login")
         assert result.returncode == 127
         assert not run.called
-
-    def test_argv_never_becomes_a_command(self, configured):
-        """Args are base64(NUL-joined), so a shell metacharacter stays an argument."""
-        with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
-            broker.run_action("run-tests", "-k", "login; rm -rf /")
-        assert _argv_of(run) == ["-k", "login; rm -rf /"]
-        assert "rm -rf" not in " ".join(run.call_args[0][0][:-1])
 
     def test_pins_the_host_key(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
@@ -123,17 +104,19 @@ class TestRunAction:
         assert f"UserKnownHostsFile={broker.KNOWN_HOSTS_MOUNT}" in cmd
         assert broker.KEY_MOUNT in cmd
 
-    def test_ssh_never_reads_stdin(self, configured):
-        """Inside the graphql MCP server, stdin carries the MCP protocol."""
+    def test_sends_the_body_on_stdin_not_the_callers(self, configured):
+        """Inside the graphql MCP server, stdin carries the MCP protocol; the request
+        body is the only thing the ssh child's stdin gets."""
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.run_action("list-containers")
-        assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+        assert "stdin" not in run.call_args.kwargs
+        assert _body_of(run)["action"] == "list-containers"
 
 
-class TestSnapshotBeforeRevisionActions:
-    """The broker reads the caller's revision from the jj store without
-    snapshotting, so the client snapshots every workspace first -- otherwise an
-    edit made a moment ago could be missing from the run."""
+class TestSnapshotBeforeEveryCall:
+    """The client cannot import the broker's action registry, so every call snapshots
+    first: the broker may read the caller's revision from the jj store without
+    snapshotting, so an edit made a moment ago could otherwise be missing from the run."""
 
     _MANIFEST = json.dumps({"v": 1, "ticket": "lide-1", "repos": [
         {"name": "api", "path": "/h/api", "anchor_base": "a" * 40},
@@ -143,7 +126,7 @@ class TestSnapshotBeforeRevisionActions:
     def _commands(self, run_mock) -> list[list[str]]:
         return [c[0][0] for c in run_mock.call_args_list]
 
-    @pytest.mark.parametrize("action", ["run-tests", "graphql", "run", "chain"])
+    @pytest.mark.parametrize("action", ["run-tests", "graphql", "run", "chain", "list-containers"])
     def test_ticket_snapshots_every_mounted_repo_before_ssh(self, configured, monkeypatch, action):
         monkeypatch.setenv("CLD_TICKET_MANIFEST", self._MANIFEST)
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
@@ -158,11 +141,6 @@ class TestSnapshotBeforeRevisionActions:
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.run_action("run-tests")
         assert self._commands(run)[0] == ["jj", "-R", "/workspace/current", "status"]
-
-    def test_other_actions_do_not_snapshot(self, configured):
-        with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
-            broker.run_action("list-containers")
-        assert [c[0] for c in self._commands(run)] == ["ssh"]
 
     @pytest.mark.parametrize("failure", [FileNotFoundError("jj"), subprocess.TimeoutExpired("jj", 30)],
                              ids=["missing-jj", "stuck-jj"])
@@ -183,35 +161,33 @@ class TestGraphqlOp:
         with patch("cld.broker.subprocess.run", return_value=_cp(returncode=0, stdout="ok")) as run:
             result = broker.graphql_op("status")
         assert result.stdout == "ok"
-        assert run.call_args[0][0][-1].startswith("graphql a.t1.cld ")
-        assert _argv_of(run) == ["status"]
+        assert _body_of(run) == {"v": 1, "action": "graphql", "repo": "", "args": ["status"]}
         assert run.call_args.kwargs["capture_output"] is True
 
     def test_query_string_with_spaces_quotes_and_semicolon_is_one_argv_element(self, configured):
-        """Mirrors test_argv_never_becomes_a_command: a query string is one opaque argument."""
+        """A query string stays one opaque argument in the request's args list."""
         weird = 'query { user(id: "1; rm -rf /") { name } }'
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.graphql_op("query", "local", weird, "{}")
-        assert _argv_of(run) == ["query", "local", weird, "{}"]
-        assert "rm -rf" not in " ".join(run.call_args[0][0][:-1])
+        assert _body_of(run)["args"] == ["query", "local", weird, "{}"]
+        assert "rm -rf" not in " ".join(run.call_args[0][0])
 
     def test_capture_can_be_disabled(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.graphql_op("start", capture=False)
         assert run.call_args.kwargs["capture_output"] is False
 
-    def test_repo_becomes_a_leading_repo_flag(self, configured):
-        """A ticket container's repo target travels as `--repo <name>` BEFORE the
-        op, where the broker script's parse_repo_arg consumes it (design section 6.1)."""
+    def test_repo_becomes_the_repo_field(self, configured):
+        """A ticket container's repo target travels as the request's `repo` field."""
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.graphql_op("status", repo="lide-api")
-        assert _argv_of(run) == ["--repo", "lide-api", "status"]
+        assert _body_of(run) == {"v": 1, "action": "graphql", "repo": "lide-api", "args": ["status"]}
 
-    def test_no_repo_keeps_v1_argv(self, configured):
-        """Single-repo and v1 callers send exactly the argv they always did."""
+    def test_no_repo_is_an_empty_field(self, configured):
+        """Single-repo and v1 callers send an empty repo and their usual argv."""
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.graphql_op("status")
-        assert _argv_of(run) == ["status"]
+        assert _body_of(run) == {"v": 1, "action": "graphql", "repo": "", "args": ["status"]}
 
 
 class TestBrokerTaskAgentOp:
@@ -221,9 +197,13 @@ class TestBrokerTaskAgentOp:
         with patch("cld.broker.subprocess.run", return_value=_cp(returncode=0)) as run:
             rc = broker.broker_task_agent_op("start", argv)
         assert rc == 0
-        assert run.call_args[0][0][-1].startswith("task-agent a.t1.cld ")
-        assert _argv_of(run) == ["start", *argv]
+        assert _body_of(run) == {"v": 1, "action": "task-agent", "repo": "", "args": ["start", *argv]}
         assert run.call_args.kwargs["capture_output"] is False
+
+    def test_repo_is_a_field(self, configured):
+        with patch("cld.broker.subprocess.run", return_value=_cp(returncode=0)) as run:
+            broker.broker_task_agent_op("start", ["@x"], repo="api")
+        assert _body_of(run) == {"v": 1, "action": "task-agent", "repo": "api", "args": ["start", "@x"]}
 
     def test_propagates_exit_code(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp(returncode=2)):
@@ -231,7 +211,7 @@ class TestBrokerTaskAgentOp:
 
 
 class TestBrokerJobOps:
-    """`run` and `chain` send an optional leading --repo, then the op, then its args."""
+    """`run` and `chain` send the optional repo as a field, then the op and its args."""
 
     @pytest.mark.parametrize(("helper", "action"), [
         (broker.broker_run_op, "run"), (broker.broker_chain_op, "chain"),
@@ -239,13 +219,13 @@ class TestBrokerJobOps:
     def test_uses_its_own_action(self, configured, helper, action):
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             helper("start", "@x", "-r", "abc")
-        assert run.call_args[0][0][-1].startswith(f"{action} a.t1.cld ")
-        assert _argv_of(run) == ["start", "@x", "-r", "abc"]
+        assert _body_of(run) == {"v": 1, "action": action, "repo": "", "args": ["start", "@x", "-r", "abc"]}
 
-    def test_repo_leads_the_op(self, configured):
+    def test_repo_is_a_field(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
             broker.broker_run_op("start", "@x", repo="api")
-        assert _argv_of(run) == ["--repo", "api", "start", "@x"]
+        assert _body_of(run)["repo"] == "api"
+        assert _body_of(run)["args"] == ["start", "@x"]
 
     def test_streams_by_default_and_captures_on_request(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp()) as run:
@@ -285,7 +265,7 @@ class TestListRegisteredRepos:
         out = "lide-api\t/h/lide-api\tyes\ndeps\t/h/deps\tno\n"
         with patch("cld.broker.subprocess.run", return_value=_cp(returncode=0, stdout=out)) as run:
             assert broker.list_registered_repos() == [("lide-api", "/h/lide-api", True), ("deps", "/h/deps", False)]
-        assert run.call_args[0][0][-1].startswith("list-repos a.t1.cld ")
+        assert _body_of(run)["action"] == "list-repos"
 
     def test_failure_is_empty(self, configured):
         with patch("cld.broker.subprocess.run", return_value=_cp(returncode=3, stderr="boom")):

@@ -11,7 +11,7 @@ container -- each maps 1:1 to an `action_<name>` in the broker script. Anything 
 exposed here simply cannot be done from a container, by construction.
 """
 
-import base64
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -27,36 +27,43 @@ log = get_logger(__name__)
 KEY_MOUNT = "/run/secrets/broker-key"
 KNOWN_HOSTS_MOUNT = "/run/secrets/broker-known-hosts"
 
-# Login user when `broker_endpoint` carries no `user@`.
-_DEFAULT_USER = "zet"
-
-# Actions that act on the caller's revision, which the broker reads from the
-# jj store without snapshotting (broker/cld-broker.py:LabelCaller.revision).
-_REVISION_ACTIONS = ("run-tests", "graphql", "run", "chain")
+# Exit codes the broker uses for its own outcomes. Kept equal to
+# broker/cld_broker/contract.py by hand: the broker is stdlib-only and this client
+# does not import it.
+EXIT_BAD_REQUEST = 80
+EXIT_DENIED = 81
+EXIT_BROKER_ERROR = 82
+EXIT_RESERVED_CHILD = 83
 
 
 def broker_available() -> bool:
-    """True when this container has an endpoint, the restricted key AND the known_hosts.
+    """True when this container has an endpoint naming a user, the key AND the known_hosts.
 
-    All three, because ``run_action`` always ssh's with ``StrictHostKeyChecking=yes``
-    against ``KNOWN_HOSTS_MOUNT``: without that mount the connection can only fail on
-    the host-key check. ``stage_broker`` merely warns host-side when
-    ``broker_known_hosts`` is unset or missing, so counting it here is what turns a raw
-    ssh error into the callers' actionable "set broker_key (and broker_known_hosts)".
+    The endpoint must carry ``user@``: the broker's sshd names the operator, and there
+    is no default login. All mounts, because ``run_action`` always ssh's with
+    ``StrictHostKeyChecking=yes`` against ``KNOWN_HOSTS_MOUNT``: without that mount the
+    connection can only fail on the host-key check, so counting it here is what turns a
+    raw ssh error into the callers' actionable "set broker_dir".
     """
+    user, _host, _port = _endpoint()
     return (
-        bool(os.environ.get("CLD_BROKER_ENDPOINT"))
+        bool(user)
+        and bool(os.environ.get("CLD_BROKER_ENDPOINT"))
         and Path(KEY_MOUNT).exists()
         and Path(KNOWN_HOSTS_MOUNT).exists()
     )
 
 
 def _endpoint() -> tuple[str, str, str]:
-    """Split ``CLD_BROKER_ENDPOINT`` ([user@]host:port) into (user, host, port)."""
+    """Split ``CLD_BROKER_ENDPOINT`` (user@host:port) into (user, host, port).
+
+    ``user`` is empty when the endpoint carries no ``@``; ``broker_available`` refuses
+    that, because the broker's sshd has no default login.
+    """
     endpoint = os.environ.get("CLD_BROKER_ENDPOINT", "")
-    user, sep, hostport = endpoint.rpartition("@")
+    user, _sep, hostport = endpoint.rpartition("@")
     host, _, port = hostport.partition(":")
-    return (user if sep else _DEFAULT_USER), host, (port or "2222")
+    return user, host, (port or "2222")
 
 
 # Bounds the pre-call snapshot: a stuck jj lock must not hang every broker call.
@@ -93,14 +100,19 @@ def snapshot_workspaces() -> None:
             return
 
 
-def run_action(action: str, *args: str, capture: bool = False) -> subprocess.CompletedProcess:
+def run_action(
+    action: str, *args: str, repo: str = "", capture: bool = False,
+) -> subprocess.CompletedProcess:
     """Run *action* on the host broker with *args*, over ssh.
 
-    The wire format is `<action> <session> <base64-argv>`; the argv is
-    base64(NUL-joined) so it can only ever become arguments to the action's command,
-    never a host command (the broker never evals it). With ``capture=False``
-    stdout/stderr are inherited so the broker's output streams straight to the user
-    (lifecycle ops); with ``capture=True`` stdout is captured for parsing.
+    The wire is ``ssh ... -- request``: sshd passes no arguments, so the action, the
+    repo and the argv travel as one JSON body on stdin,
+    ``{"v": 1, "action": ..., "repo": ..., "args": [...]}``. The body holds no session;
+    sshd binds the caller's identity to its key. The caller's own stdin is never
+    inherited (inside the graphql MCP server it carries the protocol). With
+    ``capture=False`` stdout/stderr are inherited so the broker's output streams
+    straight to the user (lifecycle ops); with ``capture=True`` stdout is captured for
+    parsing.
     """
     if not broker_available():
         log.warning(
@@ -111,23 +123,28 @@ def run_action(action: str, *args: str, capture: bool = False) -> subprocess.Com
             [], 127, stdout="", stderr="the cld broker is not configured for this container",
         )
 
-    if action in _REVISION_ACTIONS:
-        snapshot_workspaces()
+    # Every call snapshots first: the client cannot import the broker's action
+    # registry, and the broker may read the caller's revision without snapshotting.
+    snapshot_workspaces()
     user, host, port = _endpoint()
-    payload = base64.b64encode(b"".join(a.encode() + b"\0" for a in args)).decode("ascii")
-    session = os.environ.get("SESSION_NAME", "")
+    body = json.dumps({"v": 1, "action": action, "repo": repo, "args": list(args)})
     cmd = [
         "ssh", "-i", KEY_MOUNT,
         "-o", f"UserKnownHostsFile={KNOWN_HOSTS_MOUNT}",
         "-o", "StrictHostKeyChecking=yes",
         "-o", "IdentitiesOnly=yes",
         "-p", port, f"{user}@{host}",
-        "--", f"{action} {session} {payload}",
+        "--", "request",
     ]
-    log.debug("broker: %s %s (%d args)", action, session, len(args))
-    # No action reads stdin, and inside the graphql MCP server stdin carries its
-    # protocol messages: an inheriting ssh would swallow them.
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=capture, text=True)
+    log.debug("broker: %s %s (%d args)", action, repo, len(args))
+    result = subprocess.run(cmd, input=body, capture_output=capture, text=True)
+    if result.returncode == 255:
+        # ssh's own code: the connection or the key failed before the broker ran.
+        log.warning(
+            "the cld broker did not accept this container (ssh exit 255): the broker may "
+            "be down, or this container's key is not registered -- restart the container.",
+        )
+    return result
 
 
 def _parse_container_line(line: str) -> dict | None:
@@ -218,37 +235,36 @@ def graphql_op(
     lifecycle and attaches credentials to queries the container never sees
     (docs/impl-graphql-broker-plan.md). *op* is one of
     start/stop/restart/status/logs/query/introspect/endpoints. *repo* names
-    the target repo of a multi-repo ticket container, sent as a leading
-    ``--repo <name>`` the broker validates against the caller's manifest
-    labels (design-ticket-containers.md section 6.1); empty means the
-    caller's single repo, which is all a v1 kind has. Defaults to
-    ``capture=True`` (unlike ``broker_task_agent_op``, which streams to the
-    user) because every caller here is an MCP tool that
-    needs the broker's stdout back as a return value, not a human watching a
-    terminal.
+    the target repo of a multi-repo ticket container, sent as the request's ``repo``
+    field, which the broker validates against the caller's manifest labels
+    (design-ticket-containers.md section 6.1); empty means the caller's single repo,
+    which is all a v1 kind has. Defaults to ``capture=True`` (unlike
+    ``broker_task_agent_op``, which streams to the user) because every caller here is
+    an MCP tool that needs the broker's stdout back as a return value, not a human
+    watching a terminal.
     """
-    repo_args = ("--repo", repo) if repo else ()
-    return run_action("graphql", *repo_args, op, *args, capture=capture)
+    return run_action("graphql", op, *args, repo=repo, capture=capture)
 
 
-def broker_task_agent_op(op: str, extra_args: list[str] | None = None) -> int:
+def broker_task_agent_op(
+    op: str, extra_args: list[str] | None = None, repo: str = "",
+) -> int:
     """Delegate a `cld task-agent <op>` to the host broker.
 
     The broker's task-agent action enforces the argv rules a container must not
     be able to bypass -- it denies ``--force`` and a caller-supplied
     ``--parent``, and stamps the calling session as the parent itself (see
-    broker/cld-broker.py). ``start`` names its repo with a leading ``--repo
-    <name>`` in *extra_args*, which the broker resolves against the caller's
-    mounts, then the host registry; the other ops need no repo.
+    broker/cld-broker.py). *repo* travels as the request's ``repo`` field for
+    ``start``, which the broker resolves against the caller's mounts, then the host
+    registry; the other ops need no repo.
     """
-    return run_action("task-agent", op, *(extra_args or [])).returncode
+    return run_action("task-agent", op, *(extra_args or []), repo=repo).returncode
 
 
 def _broker_job_op(
     action: str, op: str, args: tuple[str, ...], repo: str, capture: bool,
 ) -> subprocess.CompletedProcess:
-    repo_args = ("--repo", repo) if repo else ()
-    return run_action(action, *repo_args, op, *args, capture=capture)
+    return run_action(action, op, *args, repo=repo, capture=capture)
 
 
 def broker_run_op(
@@ -256,9 +272,9 @@ def broker_run_op(
 ) -> subprocess.CompletedProcess:
     """Delegate a `cld run <op>` (start|status|cancel) to the host broker.
 
-    *repo* names the target repo of a multi-repo ticket container as a leading
-    ``--repo <name>``, before *op*, the way ``graphql_op`` sends it. Output streams to
-    the user unless ``capture=True``, which ``wait`` needs to read the state.
+    *repo* names the target repo of a multi-repo ticket container as the request's
+    ``repo`` field. Output streams to the user unless ``capture=True``, which ``wait``
+    needs to read the state.
     """
     return _broker_job_op("run", op, args, repo, capture)
 

@@ -100,13 +100,14 @@ class TestTaskAgentDispatch:
         assert "--parent" not in argv          # the broker sets it, host-side
         assert "--repo" not in argv            # none given: the broker's single-repo default
 
-    def test_start_repo_leads_the_argv(self, tmp_path, monkeypatch):
-        """The broker consumes only a LEADING --repo; anything later is start's own argv."""
+    def test_start_passes_repo_as_the_field(self, tmp_path, monkeypatch):
+        """The repo travels in the request's `repo` field, never as argv."""
         with ExitStack() as stack:
             op = self._broker(stack, tmp_path, monkeypatch)
             result = runner.invoke(app, ["task-agent", "start", "@some-task", "-n", "s", "--repo", "other"])
         assert result.exit_code == 0, result.output
-        assert op.call_args.args == ("start", ["--repo", "other", "@some-task", "-n", "s"])
+        assert op.call_args.args == ("start", ["@some-task", "-n", "s"])
+        assert op.call_args.kwargs == {"repo": "other"}
 
     def test_start_folds_local_files_into_the_prompt_in_order(self, tmp_path, monkeypatch):
         first = tmp_path / "a.md"; first.write_text("# First\n")
@@ -171,7 +172,7 @@ class TestTaskAgentDispatch:
             op = self._broker(stack, tmp_path, monkeypatch, available=False)
             result = runner.invoke(app, ["task-agent", "shutdown", "slug"])
         assert result.exit_code == 1
-        assert "broker_key" in result.output
+        assert "broker_dir" in result.output
         assert "transcript" in result.output      # reading the fleet needs no broker
         assert not op.called
 
@@ -383,7 +384,7 @@ class TestRunAndChainDispatch:
              patch(f"cld.cli_container.broker_{kind}_op") as op:
             result = runner.invoke(app, [kind, "status"])
         assert result.exit_code == 1
-        assert "broker_key" in result.output
+        assert "broker_dir" in result.output
         assert not op.called
 
 
