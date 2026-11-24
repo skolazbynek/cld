@@ -613,3 +613,81 @@ changes of section 3; the action tasks do the same for their code (exceptions, `
    (4.3).
 5. **Unbuilt broker designs** (`design-broker-profile.md`, `design-broker-test-jobs.md`,
    `design-broker-identities.md`). Resolved: left alone; each is updated when it is built.
+
+## 9. Repo `.env` and user-only config
+
+**Problem.** `Config.from_env` loads `<cwd>/.env` into `os.environ` (`cld/config.py:344`, reader
+`:198-217`) before it finds the user config through `Path.home()` (`:346`, `:121-122`). The broker
+starts `cld` with the repo as cwd (`actions/task_agent.py:64,78`, `actions/jobs.py:368`), and an
+agent can write that `.env`. It can set `HOME` (the "user" layer then comes from a repo-chosen
+file, so `_USER_ONLY_KEYS` no longer holds), any `CLD_*` variable, and in a container
+`CLD_BROKER_ENDPOINT` (`cld/broker.py:51,63`). Separately, a repo's `.cld/config.toml` may set
+`mailbox_root` (`config.py:84,111,377`); `~/.cld` is then mounted read-write (`docker.py:1428`)
+with the other sessions' keys in `~/.cld/broker/sessions/`.
+
+**Change.**
+1. `from_env` reads no `.env`. `_load_dotenv`, `_ENV_USER_ONLY_KEYS` and the `dotenv` parameter
+   go. Order: defaults < user TOML < repo `.cld/config.toml` < `CLD_*` from the real environment.
+2. `mailbox_root` joins `_USER_ONLY_KEYS`; a repo value is ignored with the existing warning.
+   `CLD_MAILBOX_ROOT` from the real environment still works, as `CLD_BROKER_DIR` does.
+3. `stage_mailbox` refuses a mailbox root that holds `broker_dir`: with `broker_dir` set and its
+   resolved path inside the resolved mailbox root, `sys.exit` naming both (as `_refuse_store`,
+   `docker.py:394`). `_broker_paths` already refuses the key then (`broker_keys.py:62-70`), but
+   `stage_broker` only logs it and the launch goes on, so the mount would still expose the other
+   sessions' keys. Exit, not skip: a task-agent or ticket without its mailbox does not work.
+
+Unchanged: the broker reads the repo `.env` as test and GraphQL secrets (`secrets.py`). Its own
+`_mailbox_root` (`secrets.py:116-121`) already reads only the user config and `broker.conf`.
+
+**Callers.** All go through `from_env`; nothing else reads `.env` into `os.environ`.
+
+| Caller | Gets from `.env` today | After |
+|---|---|---|
+| Host commands: `cli.py:148`-`:1211`, `ticket.py:365` | `CLD_*` settings; `HOME`, `HUB_MODE`/`AGENT_MODE` (`cli.py:106`, `docker.py:259`), `CLD_LOG_*` (`log.py:81,106`); any variable for the `docker`, `jj`, `git`, `ssh-keygen` children | user config, repo `.cld/config.toml`, or `CLD_*` exported in the shell |
+| Broker-started `cld task-agent`, `run`, `chain` | the same, chosen by the repo | the broker's environment and `broker.conf` (`task_agent.py:26-42`) |
+| Detached chain runner (`cli.py:974-998`, `:1012`) | a copy, then a reload | the parent's real environment |
+| Container side: `cli_container.py:197`-`:553`, `mcp/messenger.py:69,184`, `mcp/graphql.py:268`, `messenger/agent_loop.py:431`, `messenger/identity.py:31`, `messenger/send.py:20` | an agent-written `.env` in the cwd overrides the launcher's `CLD_BROKER_ENDPOINT`, `CLD_PATH_MAP`, `CLD_HOST_*`, `CLD_TICKET_MANIFEST` | nothing; the launcher's `-e` values stand. No host checkout file reaches a container, so nothing legitimate is lost |
+
+**What breaks for users.** A `CLD_*` key (or `HOME`, `DOCKER_HOST`, ...) kept in a repo `.env` for
+cld stops working; it moves to the user config, the repo `.cld/config.toml` or the shell.
+`mailbox_root` in a repo `.cld/config.toml` is ignored with a warning; it moves to the user
+config. No documented feature puts `CLD_*` keys in `.env` for cld: the `CLD_GRAPHQL_*`,
+`CLD_HOOK_*`, `CLD_RT_*`, `CLD_IDENTITY_*` names there are read by the broker and runners from
+the staged copy, and stay. Only the config order documents `.env`.
+
+**Docs.** `README.md:395-403`: drop step 4; one line says a repo `.env` is only the broker's
+secrets file. `README.md:407`: user-only keys are `home_mounts_*`, `broker_dir`, `mailbox_root`.
+`README.md:436`: `mailbox_root` row says "user config only". `CLAUDE.md:18`: order without
+`.env`. `cld/config.default.toml:60`: "user config only". `cld/config.py:113-115`, `:343`
+comments: task 1. Not changed: `docs/design-agent-messaging.md:498` (`CLD_MAILBOX_ROOT` still
+works), `MANUAL_TESTS.md`.
+
+**Tests.** Deleted: `TestLoadDotenv` (4 cases) and the `_load_dotenv` import in
+`tests/test_docker.py`. Mechanical: `TestMessengerConfig.test_toml_overrides` moves
+`mailbox_root` into a user TOML.
+1. `test_cwd_dotenv_is_not_loaded` (replaces `test_dotenv_overrides_toml`): cwd is a temp dir
+   whose `.env` holds `CLD_BASE_IMAGE=dotenv-base` and `HOME=<tmp>/fake`; repo TOML
+   `base_image = "p"`. Expect `cfg.base_image == "p"`, no `CLD_BASE_IMAGE` in `os.environ`,
+   `HOME` unchanged.
+2. `test_user_only_key_ignored_in_repo_config` (replaces `test_broker_dir_is_user_only`,
+   parametrized, `ids=["broker-dir", "mailbox-root"]`): user TOML sets the key to `/user/x`, repo
+   TOML to `/repo/x`. Expect `/user/x` and the "is ignored" warning on stderr.
+3. `test_mailbox_root_holding_broker_dir_refused` (`tests/test_docker.py`):
+   `Config(mailbox_root=<tmp>/.cld, broker_dir=<tmp>/.cld/broker)`. Expect `stage_mailbox(cfg)`
+   to raise `SystemExit` with a message naming both paths.
+
+**Tasks.** None touches `broker/cld_broker/output.py`, `broker/cld_broker/core.py` or
+`cld/broker_keys.py`.
+
+| # | Task | Owns | Depends on | Exit criterion |
+|---|---|---|---|---|
+| 1 | **No `.env`, user-only `mailbox_root`** | `cld/config.py`, `tests/test_config.py` | this section | tests 1-2 and `tests/test_config.py` pass |
+| 2 | **Mailbox refusal** | `cld/docker.py` (`stage_mailbox` only), `tests/test_docker.py` | 1 (removed import) | test 3, `tests/test_docker.py` and the full suite pass |
+| 3 | **Docs** | `README.md`, `CLAUDE.md`, `cld/config.default.toml` | none | no config-order row names `.env` (`grep`) |
+
+**Open decision.** `ssl_certs_path` and `ssh_auth_sock` are not user-only either. A repo can set
+`ssl_certs_path` to any host directory, mounted read-only at `/etc/ssl/certs`
+(`docker.py:1392-1402`), for example `~/.cld/broker`; and `ssh_auth_sock` to any host socket
+(`docker.py:1373-1380`), for example the docker socket. Same class as `mailbox_root`, found by
+reading, not by a run. Recommended: add both to `_USER_ONLY_KEYS` in task 1, plus their README
+rows in task 3.
