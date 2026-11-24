@@ -1,7 +1,7 @@
-# Host broker — home-directory setup (scratch note, safe to delete)
+# Host broker -- home-directory setup (scratch note, safe to delete)
 
-Everything lives under `~/.cld/broker/`. No `/etc`, no `/opt`. Run all commands
-from the repo root. Replace the two paths in step 3 with your real repo + `.env`.
+Everything lives under `~/.cld/broker/`. No `/etc`, no `/opt`. Replace the
+paths below with your real ones.
 
 Prereq: `runtests:latest` is built (`runtests/build.sh`).
 
@@ -16,31 +16,21 @@ mkdir -p "$BROKER" && chmod 700 "$BROKER"
 broker/keygen.sh "$BROKER"
 ```
 
-Writes into `$BROKER/`: `broker_key(.pub)`, `broker_authorized_keys`,
-`broker_ssh_host_ed25519_key(.pub)`.
+Writes into `$BROKER/`: `broker_ssh_host_ed25519_key(.pub)`, an empty
+`broker_authorized_keys` (0600), and `known_hosts`. There is no shared client
+key: cld generates one key per session at launch and writes that session's
+line into `broker_authorized_keys`.
 
-## 2. known_hosts (for the container side later)
-
-```bash
-printf '[host.docker.internal]:2222 %s\n' \
-  "$(awk '{print $1, $2}' "$BROKER/broker_ssh_host_ed25519_key.pub")" \
-  > "$BROKER/known_hosts"
-```
-
-## 3. Broker script + config + control script
+## 2. Broker config + control script
 
 ```bash
-cp broker/cld-broker.py "$BROKER/cld-broker.py" && chmod +x "$BROKER/cld-broker.py"
 cp broker/broker.conf.sample "$BROKER/broker.conf"
 ${EDITOR:-nano} "$BROKER/broker.conf"
-
-# Put brokerctl on PATH so operation is just `brokerctl start|restart|shutdown`.
-mkdir -p ~/.local/bin
-ln -sf "$PWD/broker/cld-cld-brokerctl.sh" ~/.local/bin/brokerctl
+cld-brokerctl install
 ```
 
-Set in `broker.conf` (broker-wide only — the repo and its `.env` are
-resolved per request from the calling master, so nothing per-repo goes here):
+Set in `broker.conf` (broker-wide only -- the repo and its `.env` are resolved
+per request, so nothing per-repo goes here):
 
 ```sh
 RUNTESTS_IMAGE=runtests:latest
@@ -49,7 +39,12 @@ RUNTESTS_IMAGE=runtests:latest
 PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 ```
 
-## 4. sshd config (home paths)
+`install` copies `cld-broker.py` and the `cld_broker/` package into `$BROKER`.
+It is a copy, never a symlink, and needs no restart.
+
+Put `broker/cld-brokerctl.sh` on PATH as `cld-brokerctl` if you like.
+
+## 3. sshd config (home paths)
 
 ```bash
 GW=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')  # usually 172.17.0.1
@@ -62,6 +57,7 @@ AuthorizedKeysFile $BROKER/broker_authorized_keys
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+PermitUserEnvironment CLD_BROKER_SESSION
 ForceCommand $BROKER/cld-broker.py
 SetEnv CLD_BROKER_CONF=$BROKER/broker.conf
 PermitTTY no
@@ -74,64 +70,59 @@ PidFile $BROKER/sshd.pid
 EOF
 ```
 
-`SetEnv CLD_BROKER_CONF=…` is what lets the broker find its config in home
+`PermitUserEnvironment CLD_BROKER_SESSION` is what lets sshd set the session
+from the matched key line. Keep `AcceptEnv` out: the client must not send it.
+`SetEnv CLD_BROKER_CONF=...` is what lets the broker find its config in home
 (its built-in default is `/etc/cld/broker.conf`).
 
-## 5. Operate it with `brokerctl`
+## 4. Operate it with `cld-brokerctl`
 
-Setup is done. From here operation is seamless — `brokerctl` launches sshd
+Setup is done. From here operation is seamless -- `cld-brokerctl` launches sshd
 detached (no `-D`, so closing the shell won't kill it), tracks it by PID file,
 and logs to `$BROKER/sshd.log`:
 
 ```bash
-brokerctl start      # start (idempotent; no-op if already running)
-brokerctl status     # running/stopped + listen address
-brokerctl restart    # after editing config, or to pick up a new runtests image
-brokerctl shutdown   # stop
-brokerctl logs 50    # tail the sshd log
+cld-brokerctl start      # start (idempotent; no-op if already running)
+cld-brokerctl status     # running/stopped + listen address
+cld-brokerctl restart    # after editing config, or to pick up a new runtests image
+cld-brokerctl shutdown   # stop
+cld-brokerctl logs 50    # tail the sshd log
+cld-brokerctl requests   # tail the broker request log
 ```
 
-Port 2222 (>1024) needs no root. If `start` reports an error mentioning
-`/run/sshd`, create that dir once (`sudo mkdir -p /run/sshd`) and retry; the
-broker still runs as `$USER` via `AllowUsers`, so it owns your repos + docker.
-`brokerctl` reads `$CLD_BROKER_DIR` (default `~/.cld/broker`).
+`start` refuses a config without `PermitUserEnvironment CLD_BROKER_SESSION`, or
+one where `~/.ssh/environment` or a `SetEnv` line sets it. Port 2222 (>1024)
+needs no root. If `start` reports `/run/sshd`, create that dir once
+(`sudo mkdir -p /run/sshd`) and retry; the broker still runs as `$USER` via
+`AllowUsers`, so it owns your repos + docker. `cld-brokerctl` reads
+`$CLD_BROKER_DIR` (default `~/.cld/broker`).
 
-## 6. Smoke test (host → broker, no real master needed)
+## 5. Smoke test (host -> broker, no container)
 
-The broker resolves the repo from a running master's `org.cld.repo-root` label,
-so stand up a throwaway container carrying that label + a matching bookmark:
+`run` runs the installed `ForceCommand` with a cleared environment and the
+sshd config's `SetEnv` lines. It needs a repo and a `-s` session name whose
+container state the broker does not check:
 
 ```bash
-REPO=/abs/path/to/lide-api
-docker run -d --name cld_master_smoke --label org.cld.repo-root="$REPO" alpine sleep 300
-jj -R "$REPO" bookmark create cld_master_smoke -r @
-
-payload=$(printf '%s\0' -q -x | base64 -w0)                # pytest args: -q -x
-GW=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
-ssh -i "$BROKER/broker_key" -o StrictHostKeyChecking=no \
-    -p 2222 "$USER@$GW" -- "run-tests cld_master_smoke $payload"
-
-# should stream: jj workspace -> poetry install -> pytest. Denials to confirm the boundary:
-ssh -i "$BROKER/broker_key" -o StrictHostKeyChecking=no -p 2222 "$USER@$GW" -- "deploy x $payload"                # denied (bad action)
-ssh -i "$BROKER/broker_key" -o StrictHostKeyChecking=no -p 2222 "$USER@$GW" -- "run-tests ../etc/passwd $payload"  # denied (bad session)
-ssh -i "$BROKER/broker_key" -o StrictHostKeyChecking=no -p 2222 "$USER@$GW" -- "run-tests cld_master_none $payload"  # denied (no such master)
-
-docker rm -f cld_master_smoke; jj -R "$REPO" bookmark delete cld_master_smoke   # cleanup
+cld-brokerctl run -C /abs/path/to/lide-api -s cld_host_smoke run-tests -q -x
 ```
 
-`StrictHostKeyChecking=no` is only for this test; the container uses the pinned
-`$BROKER/known_hosts` from step 2.
+To exercise the real ssh route, a session key and a running container are
+needed -- see the host check in `MANUAL_TESTS.md`, "Broker core".
 
-## 7. Wire the container (master)
+## 6. Wire the container
 
 In your project `.cld/config.toml` (or `~/.config/cld/config.toml`):
 
 ```toml
-broker_key = "~/.cld/broker/broker_key"
+broker_dir = "~/.cld/broker"
 broker_endpoint = "host.docker.internal:2222"
-broker_known_hosts = "~/.cld/broker/known_hosts"
 ```
 
-The `cld broker` wrapper lives in `container-init.sh` (baked into the base image),
-so rebuild it once — `cld build` — for `cld broker` to appear in master. Then from
-inside master: `cld broker run-tests -k login -x tests/` (or `cld broker <name> …`).
+`broker_dir` must hold `broker_authorized_keys` and `known_hosts`, and must not
+be reachable from containers (not under `~/.claude`, the mailbox root or a
+home mount): cld writes session private keys there. `broker_endpoint` is
+`[user@]host:port`; without `user@` the launcher prefixes the operator's login
+user. Recreate the container so it gets its own key mount.
+
+Then from inside it: `cld broker run-tests -k login -x tests/`.

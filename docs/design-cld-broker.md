@@ -3,7 +3,9 @@
 **Status:** Phases 1–4 implemented (`runtests/`, `broker/`, cld plumbing). The broker now
 serves more than test running: `run-tests`, `list-containers`, `agent`, `task-agent`.
 Amended 2026-08-18 (§15) to also wire `cld agent` and `cld task-agent`, not just
-`cld master`.
+`cld master`. The core was rewritten on 2026-11-24 (package layout, per-session
+keys, JSON wire, exit codes 80-83); see `docs/design-broker-core.md`, which amends
+this document.
 **Date:** 2026-07-29
 **Related:** Option A (SSH forced command) brainstorm; supersedes the in-container
 `.env`-injection approach for the *test-running* use case.
@@ -15,37 +17,27 @@ The feature had three names -- `host-broker.sh` on the host, `brokerctl.sh` besi
 
 | | Name |
 |---|---|
-| the dispatcher sshd runs as its `ForceCommand` | `broker/cld-broker.sh` |
+| the dispatcher sshd runs as its `ForceCommand` | `broker/cld-broker.py` (entry) + `broker/cld_broker/` (package) |
 | the operator's control script for that sshd | `broker/cld-brokerctl.sh` |
-| its broker-wide config | `/etc/cld/broker.conf` (`broker/broker.conf.sample`) |
+| its broker-wide config | `~/.cld/broker/broker.conf` (`broker/broker.conf.sample`) |
 | the in-container client | `cld broker <action> [args…]` (`cld/broker.py`) |
-| config keys | `broker_key`, `broker_endpoint`, `broker_known_hosts` |
-| container env / mounts | `CLD_BROKER_ENDPOINT`, `/run/secrets/broker-key`, `/run/secrets/broker-known-hosts` |
+| config keys | `broker_dir`, `broker_endpoint` (`known_hosts` lives in `broker_dir`) |
+| container env / mounts | `CLD_BROKER_ENDPOINT`, per-session key at `/run/secrets/broker-key`, `/run/secrets/broker-known-hosts` |
 
 The client is Python now, not a generated shell wrapper: one implementation of the ssh
 call for both `cld broker` and everything that reaches the host through `cld/broker.py`
 (container enumeration, the `agent` / `task-agent` lifecycles). The action name is a
-positional (`cld broker run-tests -k login`), matching the `action_<name>` functions in
-the dispatcher and the `<action> <session> <base64-argv>` wire format; there is no
-implicit default action anymore.
+positional (`cld broker run-tests -k login`). Since the core rewrite the request is a
+JSON body on stdin (section 6) and each session's key proves its identity.
 
 ### Operator migration
 
-A host set up with the old names needs three edits (nothing else moved -- the wire
-format, the action set and the keypair are unchanged):
-
-1. **sshd config:** point `ForceCommand` at the new path, e.g.
-   `ForceCommand /path/to/cld/broker/cld-broker.sh` (sample: `broker/sshd_cld_broker.conf`).
-2. **broker config:** `mv "$CLD_BROKER_DIR/host-broker.conf" "$CLD_BROKER_DIR/broker.conf"`
-   and update `SetEnv CLD_BROKER_CONF=…/broker.conf` in the sshd config.
-3. **cld config:** rename `host_broker_key` / `host_broker_endpoint` /
-   `host_broker_known_hosts` to `broker_key` / `broker_endpoint` / `broker_known_hosts`
-   in `~/.config/cld/config.toml`. The old spellings are a **hard error**, not a
-   warning: ignoring them would leave the broker silently off, which breaks every
-   task-agent launch.
-
-Then `broker/cld-brokerctl.sh restart`, and `cld master restart` so the container picks
-up the new mounts and env.
+A host set up before the core rewrite needs: `cld-brokerctl install` (it copies the
+package), an sshd config with `PermitUserEnvironment CLD_BROKER_SESSION`, and
+`broker_dir` instead of the old per-key config keys in the cld config. Then
+`cld-brokerctl restart`, delete the old shared key files, and recreate running
+containers so each gets its own key. `docs/design-broker-core.md` section 4.6 has the
+full list.
 
 ## 1. Problem
 
@@ -69,7 +61,7 @@ streamed test output.
 
 | # | Decision |
 |---|---|
-| 1 | The docker socket is **no longer mounted** into any cld container. **Master has no docker socket** — the broker (SSH) is `claude`'s only host channel, so secrets genuinely stay away from `claude`. In-container docker needs (peer enumeration, sibling `cld agent` launches) route through broker actions; see `cld/broker.py` and the `list-containers`/`agent` actions in `broker/cld-broker.sh`. |
+| 1 | The docker socket is **no longer mounted** into any cld container. **Master has no docker socket** — the broker (SSH) is `claude`'s only host channel, so secrets genuinely stay away from `claude`. In-container docker needs (peer enumeration, sibling launches) route through broker actions; see `cld/broker.py` and the actions in `broker/cld_broker/actions/`. |
 | 2 | A **private copy of `.env` is mounted** into the `runtests` container (`claude` cannot reach that container). The broker reads `.env` without following symlinks, writes a 0600 copy in its own stage dir and mounts only that (`docs/design-secrets-containment.md` §6). |
 | 3 | `runtests` accepts an **arbitrary `REVISION`**; when run ad-hoc it **defaults to `@`**. In the brokered path the broker supplies the change. |
 | 4 | The broker passes **the current change of the `cld master` container's jj workspace**. |
@@ -93,7 +85,7 @@ guarantee `cld master`/`agent` already rely on.
 
 ```
 ┌─ STANDALONE PROJECT: runtests/ ───────┐   ┌─ cld-side glue (host) ───────────────┐
-│ own Dockerfile + entrypoint, Debian   │   │ cld-broker.sh  (SSH ForceCommand)    │
+│ own Dockerfile + entrypoint, Debian   │   │ cld_broker (SSH ForceCommand)        │
 │ jj + python + poetry + CA certs       │◀──│ resolves master session → REVISION   │
 │ single job: pytest @ a revision       │   │ (store-reading), then docker run     │
 │ zero cld coupling                     │   │ --rm runtests …                      │
@@ -187,97 +179,83 @@ that master container's host-set `org.cld.repo-root` label (Option A of §13). T
 scoping boundary is the fixed `ForceCommand` + action set, not a repo pin.
 
 **Broker config (host-side):** `RUNTESTS_IMAGE`, `PATH`, `SSH_AUTH_SOCK` — broker-wide
-only, nothing per-repo. `SSH_AUTH_SOCK` is opt-in and only the two launcher actions
-export it (`stage_agent_socket`): a container spawned on a master's behalf otherwise
-gets no ssh-agent, because sshd builds a fresh environment for the forced command.
+only, nothing per-repo. `SSH_AUTH_SOCK` is opt-in: the task-agent launcher passes it
+into the launched `cld task-agent` (`_child_env`), and runner mounts use the caller's own
+forwarded agent. A container spawned on a master's behalf otherwise gets no ssh-agent,
+because sshd builds a fresh environment for the forced command.
 It must name a socket that outlives one ssh session, which is also why connection
 agent-forwarding cannot serve here — the container outlives the connection that
 launched it.
 
-**Dispatch model.** `$SSH_ORIGINAL_COMMAND` is `<action> <session> <base64-argv>`.
-The action resolves to a shell function `action_<name>` (adding an action = defining
-a function; unknown ⇒ denied). Shared context is prepared once, then the function runs.
+**Dispatch model.** `$SSH_ORIGINAL_COMMAND` must be exactly `request`. The body is a
+JSON object on stdin with exactly `v` (1), `action`, `repo` and `args`. `cld_broker.core`
+looks the action up in `cld_broker/actions/REGISTRY` (an explicit module list; adding an
+action = adding a module with an `ACTION`), checks the caller kind, repo, revision and
+secrets needs declared by the op, then calls it. The body carries no session: sshd
+proves it from the key (section 4 of `docs/design-broker-core.md`). A bad request exits
+80, a refusal 81, a broker or host failure 82; an op returns the child's own code.
 
-**`cld-broker.sh` (sketch):**
-```bash
-read -r action session payload <<<"$SSH_ORIGINAL_COMMAND"
-[[ "$action" =~ ^[a-z][a-z0-9-]*$ ]] || exit 2
-fn="action_${action//-/_}"; declare -F "$fn" >/dev/null || exit 2      # unknown action
-[[ "$session" =~ ^cld_master_[A-Za-z0-9_-]+$ ]] || exit 2
+`core.handle` wraps stdout and stderr in the masking streams for the whole request, then
+writes one JSON line to `REQUEST_LOG`. The op never execs, chdirs or exits: it returns
+an `int`, and `run_child` pumps child output through the masked streams.
 
-# Repo from the calling master's label (trusted, host-set) — no whitelist, no caller path.
-REPO=$(docker inspect "$session" --format '{{index .Config.Labels "org.cld.repo-root"}}')
-[ -n "$REPO" ] && { [ -d "$REPO/.jj" ] || [ -d "$REPO/.git" ]; } || exit 3   # no such master
-
-REV=$(jj -R "$REPO" log --no-graph -n1 -r "$session" -T commit_id) || exit 3  # store-reading only
-
-# Project subdir: <repo>/. by default; overridable by pyproject_dir in <repo>/.cld/config.toml.
-PROJECT_SUBDIR=$(cld_conf_get "$REPO/.cld/config.toml" pyproject_dir); : "${PROJECT_SUBDIR:=.}"
-SECRETS_ENV_FILE="$REPO/$PROJECT_SUBDIR/.env"     # (now: absolute or '..' PROJECT_SUBDIR refused)
-
-mapfile -d '' args < <(printf %s "$payload" | base64 -d)   # no eval, no host injection
-"$fn" "${args[@]}"
-
-# action_run_tests: docker run --rm <store rows of $REPO at /repo> [<private copy of .env>:/secrets/.env,readonly]
-#                   -e REVISION=$REV -e PROJECT_SUBDIR=$PROJECT_SUBDIR $RUNTESTS_IMAGE "$@"
-```
-
-**Safe arbitrary-args over SSH.** The container-side `cld broker` wrapper NUL-joins and
-base64-encodes its argv; the broker decodes into an argv array and never `eval`s it.
-Result: arbitrary pytest args are allowed, but they can only ever be argv to pytest —
-never a new host command.
+**Safe arbitrary-args over SSH.** Args arrive as JSON strings; the broker uses them as an
+argv array and never `eval`s them. Result: arbitrary pytest args are allowed, but they
+can only ever be argv to pytest — never a new host command.
 
 ## 7. Component C — cld plumbing (in the master image)
 
 **Config (`cld/config.py`):**
 ```python
-broker_key: str = ""                              # host path to dedicated PRIVATE key; empty = off
-broker_endpoint: str = "host.docker.internal:2222"
-broker_known_hosts: str = ""                      # pinned host key
+broker_dir: str = ""                              # host dir with broker_authorized_keys; empty = off
+broker_endpoint: str = "host.docker.internal:2222"  # [user@]host:port
 ```
 
-**`build_container_args` (guarded on `broker_key`):**
+**`stage_broker` (called when `broker_dir` is set):** registers a fresh per-session key
+in `<broker_dir>/broker_authorized_keys`, so sshd proves the session, then adds:
 ```
 --add-host=host.docker.internal:host-gateway          # Linux, Docker 20.10+
--v <key>:/run/secrets/broker-key:ro
--v <known_hosts>:/run/secrets/broker-known-hosts:ro
--e CLD_BROKER_ENDPOINT=host.docker.internal:2222
+-v <broker_dir>/sessions/<session>/key:/run/secrets/broker-key:ro
+-v <broker_dir>/known_hosts:/run/secrets/broker-known-hosts:ro
+-e CLD_BROKER_ENDPOINT=[user@]host:port
 ```
 
-**`cld broker` wrapper (installed by `container-init.sh` when `CLD_BROKER_ENDPOINT` set):**
-```bash
-payload=$(printf '%s\0' "$@" | base64 -w0)
-exec ssh -i /run/secrets/broker-key \
+**`cld broker` (the client is `cld/broker.py`; `container-init.sh` only checks the
+mounts):** it builds the ssh argv and sends a JSON body on stdin:
+```python
+ssh -i /run/secrets/broker-key \
   -o UserKnownHostsFile=/run/secrets/broker-known-hosts \
   -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
-  -p "${CLD_BROKER_ENDPOINT##*:}" broker@"${CLD_BROKER_ENDPOINT%%:*}" \
-  -- "run-tests $SESSION_NAME $payload"
+  -p <port> <user>@<host> -- request
+# stdin: {"v": 1, "action": "run-tests", "repo": "", "args": ["-k", "login", "-x", "tests/"]}
 ```
 
 **Host setup (once, pre-launch):** dedicated hardened `sshd` (own port bound to the
-docker bridge gateway) with `Match User cld-broker` / `ForceCommand
-/opt/cld/cld-broker.sh`, plus the dedicated keypair. `cld` only ships the client
-side (key mount + wrapper + image name); the sshd + broker script are host setup.
+docker bridge gateway) with `ForceCommand <broker-dir>/cld-broker.py`,
+`PermitUserEnvironment CLD_BROKER_SESSION`, and a host-only keypair. `cld` only ships the
+client side (mounts + client + image name); the sshd + broker package are host setup.
 
 ## 8. End-to-end workflow
 
 ```
 master> cld broker run-tests -k login -x tests/                       (claude or user)
-  → ssh (restricted key) → host sshd → ForceCommand cld-broker.sh
-      → validate action=run-tests, session=cld_master_…
-      → REV = tip of session bookmark   (store-reading; may lag watchman by seconds)
+  → ssh (this session's key) → host sshd (sets CLD_BROKER_SESSION)
+  → ForceCommand cld-broker.py → cld_broker.core
+      → validate action=run-tests against the action registry
+      → REV = workspace tip <session>@   (store-reading; may lag watchman by seconds)
       → docker run --rm runtests  -e REVISION=REV  store rows  .env copy  -- -k login -x tests/
           → jj workspace add -r REV /work        (host @ untouched)
           → source .env; poetry install; pytest -k login -x tests/
-          → stdout/stderr + exit code
+          → stdout/stderr (masked) + exit code
   ← streamed back over SSH ← ← ← ← ← ← ← master shows results; secrets never present
 ```
 
 ## 9. Security model & isolation boundary
 
 - **Scoped, pre-configured, not dynamic:** the command lives host-side in the broker
-  config + `ForceCommand`. The container can only pass a session id (validated) and
-  pytest argv. It cannot change *what* runs or run anything else on the host.
+  config + `ForceCommand`. The container can only pass an action and args; its session
+  comes from the key, not the request. It cannot change *what* runs or run anything else
+  on the host.
 - **Secret isolation depends on the socket being gone** (decision 1). With no socket,
   `cld broker` is `claude`'s only host channel, and it returns only test output. A
   private 0600 copy of `.env` is mounted into the ephemeral `--rm` runner, which `claude`
@@ -290,11 +268,12 @@ master> cld broker run-tests -k login -x tests/                       (claude or
   call goes through `host_jj`, which first checks the jj ids, `commondir`, `modules/`,
   `git_target` and the host jj version.
 - **VCS isolation:** `jj workspace add` guarantees the host user's `@` is never moved.
-- **Repo scoping (multi-repo, §13):** the target repo comes from the calling master's
-  host-set label, never caller input, so a request can only reach a repo that already
-  has a master — not an arbitrary host path.
-- **Blast radius:** a leaked key unlocks the defined actions for any repo that has a
-  running master. No per-master key isolation (accepted; single-user host).
+- **Repo scoping (multi-repo, §13):** the target repo comes from the calling session's
+  host-set labels, never caller input, so a request can only reach a repo that session
+  mounts — not an arbitrary host path.
+- **Blast radius:** a leaked session key unlocks the defined actions for that session's
+  repo while its container runs. The broker requires the container to be running, so a
+  stopped session's key opens nothing.
 
 | Unit | Knows about | Coupling |
 |---|---|---|
@@ -335,7 +314,7 @@ master> cld broker run-tests -k login -x tests/                       (claude or
 - *Verified (with jj/docker shims):* a valid `run-tests <session> <b64>` resolves the revision via `jj -R <repo> log -r <session>` and builds the correct `docker run` with decoded pytest argv; bad action, path-traversal sessions, and shell-metachar sessions all exit non-zero. `keygen.sh` produces the client/host keys, `restrict`-prefixed authorized_keys, and the known_hosts line.
 
 **Phase 3 — cld plumbing. ✅ done.**
-- Config fields `broker_key` / `broker_endpoint` / `broker_known_hosts` (§7), `stage_broker()` wired master-only into `build_container_args`, `cld broker` wrapper in `container-init.sh` (supports `[user@]host:port`), docs (CLAUDE.md, config template, `.claude/skills/cld broker run-tests-tests/`), and `TestStageBroker` unit tests.
+- Broker config fields (§7), `stage_broker()` wired master-only into `build_container_args`, the client in `container-init.sh` (supports `[user@]host:port`), docs, and `TestStageBroker` unit tests.
 - *Verified end-to-end, including from a live master:* `stage_broker` mounts/gateway/endpoint tests pass; the generated `cld broker` wrapper parses endpoints and emits the exact base64(NUL-joined) payload the broker decodes. With the host-side sshd running, `docker exec`'d into a real running `cld_master_<repo>_*` container, `cld broker -q --collect-only` correctly resolved the repo via the container's `org.cld.repo-root` label, the broker ran `runtests` against that session's current change, and pytest collected the suite with exit 0 -- confirming the label-based multi-repo resolution (not just a single hard-pinned repo) works against a real master container, not just a synthetic session.
 
 **Phase 4 — operation UX. ✅ done (operation); init/test still optional.**
@@ -353,18 +332,19 @@ master> cld broker run-tests -k login -x tests/                       (claude or
 ## 13. Multi-repo (any repo, no whitelist)
 
 The broker is not pinned to a repo. Per request it learns the target from the
-**calling master container's `org.cld.repo-root` label** — set host-side at launch
-(`build_container_args`), so it is trusted, not caller input:
+**calling session container's host-set labels** — the flat `org.cld.repo.<name>`
+labels for a ticket, `org.cld.repo-root` otherwise, both set at launch
+(`build_container_args`), so they are trusted, not caller input:
 
 ```
 REPO = docker inspect <session> --format '{{index .Config.Labels "org.cld.repo-root"}}'
 ```
 
-`<session>` == the calling container's `--name`, and the regex pins it to
-`cld_master_*` or `cld_agent_*` (the latter covers both the standing repo agent and
-task-agents; see §14). A session that names no running master/agent/task-agent
-resolves to empty → denied. This covers *any* repo, because the label is set at
-launch for every one of those roles, so it always exists once the container is up.
+`<session>` is the container name the key is bound to, and the broker requires that
+container to be running with kind `ticket` or `task-agent`; see
+`docs/design-broker-core.md` section 4. A session that names no such container is
+denied. This covers *any* repo, because the label is set at launch for every one of
+those roles, so it always exists once the container is up.
 
 **Secrets per repo.** Default `<repo>/.env`; overridable by `pyproject_dir` in the
 repo's own `<repo>/.cld/config.toml` (the broker reads that one flat key directly — no
@@ -376,12 +356,13 @@ fine: the runner just runs without it.
 share a directory, named directly by `pyproject_dir` (→ `.` by default, `svc` for a
 `svc/pyproject.toml` + `svc/.env` layout). One knob covers both.
 
-**Decisions (this round):** (A) resolve via the container label — no whitelist, no
-per-repo broker config; (spoof) **no** guard — one shared key, so any master can
-target any *active* master's repo; results stream back but raw secrets do not; bounded
-and accepted on a single-user host; (secrets) repo-root `.env` default, per-project cld
-config override rather than a label; (subdir) `PROJECT_SUBDIR` = `pyproject_dir` directly,
-since `pyproject.toml` and `.env` always share a directory — one dedicated config key.
+**Decisions (this round):** (A) resolve via the container's labels — no whitelist, no
+per-repo broker config; (spoof) **guarded now** — each session has its own key and the
+session comes from sshd, not the request (`docs/design-broker-core.md` section 4), so
+a caller cannot act as another session; (secrets) repo-root `.env` default, per-project
+cld config override rather than a label; (subdir) `PROJECT_SUBDIR` = `pyproject_dir`
+directly, since `pyproject.toml` and `.env` always share a directory — one dedicated
+config key.
 
 ## 14. Output limiting (context hygiene)
 
@@ -413,9 +394,9 @@ they can run `cld broker run-tests` too instead of only master.
 - `stage_broker` is now called for `master`, `agent`, and `task_agent` roles in
   `build_container_args` (`cld/docker.py`) — all three get the key/known_hosts mount
   and `CLD_BROKER_ENDPOINT`.
-- The dispatcher's session regex (`broker/cld-broker.sh`) now accepts `cld_agent_*`
-  in addition to `cld_master_*` — this one prefix covers both the standing repo agent
-  and task-agents, since kind is a label (`org.cld.kind`), not part of the name.
+- The dispatcher's session check now accepts agent and task-agent names as well as
+  master names. (Since the core rewrite each session has its own key, and sshd proves
+  the session from it; see `docs/design-broker-core.md` section 4.)
 
 **What did not change:** the `agent` / `task-agent` launcher actions (spawning
 siblings) stay master-only in practice, unaffected by the regex broadening — they
@@ -429,18 +410,16 @@ to those two by construction, not by an added check.
 **The new authorization boundary is a prompt, not a mechanism.** The broker itself
 cannot distinguish an agent invoking `cld broker run-tests` on its own initiative
 from one relaying an explicit instruction from its master — both look identical on
-the wire (a validated `cld_agent_*` session running the `run-tests` action). The
+the wire (a proved agent or task-agent session running the `run-tests` action). The
 constraint that agents/task-agents may only invoke it with master's explicit
 per-run authorization is instructed in their persona prompts
 (`prompts/personas/agent.md`, `prompts/personas/task-agent.md`) and the
 `broker-run-tests` / `broker-graphql-server` skills, not enforced by the broker, sshd, or
 `build_container_args`. This trades a larger blast radius (every agent and
 task-agent container — potentially several per master, per `max_task_agents` —
-now holds a broker-key mount, versus one master) for the ability to run tests from
+now holds its own session key, versus one master) for the ability to run tests from
 those contexts, accepted on the same single-user-host basis as the rest of §9's
-security model (a leaked key already unlocked the broker's actions for any repo
-with a running master; it now does the same for any repo with a running master,
-agent, or task-agent).
+security model.
 
 ## 16. Amendment (2026-08-26): the graphql action
 
@@ -462,7 +441,7 @@ without a fresh discussion):**
   *tip* (uncommitted working-copy state), not whatever the session's bookmark
   currently points to — the same fix this amendment's revision-semantics
   change applies everywhere else the broker resolves "what the caller is
-  looking at" (`resolve_test_context`, `resolve_graphql_context`). Before,
+  looking at" (`Caller.revision` in `cld_broker/caller.py`). Before,
   `-r "$session"` resolved the bookmark, which can trail an in-progress edit
   by an arbitrary number of commits; a caller testing an uncommitted change
   got tested (or served) something else. Blast radius of getting this wrong:
@@ -489,7 +468,7 @@ without a fresh discussion):**
   broker graphql start` on its own initiative from one relaying an explicit
   instruction from its master; the constraint lives in persona/skill text
   (`prompts/personas/agent.md`, `prompts/personas/task-agent.md`, the
-  `broker-run-tests` skill), not in `cld-broker.sh`, sshd, or
+  `broker-run-tests` skill), not in `cld_broker`, sshd, or
   `build_container_args`.
 - **Queries go through the broker; raw URLs need an allowlist.** `query`/
   `introspect` accept `"local"` (this session's own server), an alias
@@ -503,10 +482,9 @@ without a fresh discussion):**
   is no raw URLs at all.
 
 **What did not change:** `graphql` reuses the same session-resolution,
-label-based repo-scoping, and base64(NUL-joined)-argv-never-`eval`'d
-machinery as every other action (§9); it adds no new trust boundary beyond
-what §15 already established for agent/task-agent broker access. Output
-(logs, query responses) is masked (`mask_output`, mirroring
-`cld/log.py:mask_secrets`) and byte-capped host-side before it reaches the
-container, the same principle §6/§9 already apply elsewhere — by the time
-output reaches the container, masking it there is too late.
+label-based repo-scoping, and JSON-args-never-`eval`'d machinery as every other action
+(§9); it adds no new trust boundary beyond what §15 already established for
+agent/task-agent broker access. Output (logs, query responses) is masked
+(`cld_broker/output.py`, mirroring `cld/log.py:mask_secrets`) and byte-capped
+host-side before it reaches the container, the same principle §6/§9 already apply
+elsewhere — by the time output reaches the container, masking it there is too late.

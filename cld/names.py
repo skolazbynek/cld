@@ -4,7 +4,7 @@ An identifier is one dotted string: it is the docker container name, the jj
 workspace name, the session bookmark, the mailbox folder and the broker caller
 id. See docs/design-bookmark-naming.md. No part ever contains a dot.
 
-``broker/cld-broker.py`` is standalone and cannot import this module: the few
+``broker/cld_broker/`` is standalone and cannot import this module: the few
 strings it builds are duplicated there, with a pointer to this file. So is
 ``imgs/claude-devcontainer/vcs-lib.sh`` (the anchor ref of a git ticket).
 """

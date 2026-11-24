@@ -32,7 +32,7 @@ TICKET_LABEL = "org.cld.ticket"
 SESSION_LABEL = "org.cld.session"
 # Authoritative JSON manifest, read back via `docker inspect`.
 MANIFEST_LABEL = "org.cld.manifest"
-# Redundant flat per-repo labels for line-based readers (cld-broker.py reads
+# Redundant flat per-repo labels for line-based readers (the broker reads
 # labels without parsing JSON); must stay parseable by cld.registry's ticket_repo_mounts.
 REPO_LABEL_PREFIX = "org.cld.repo."
 

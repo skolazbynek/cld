@@ -42,7 +42,7 @@ If this fails, spawn/reap steps won't work but read-only steps (`status`,
 - `task-agent cap reached for <master>: N/N running [...]` → reap an existing agent
   (`cld task-agent shutdown <name>`) or raise `max_task_agents`/`CLD_MAX_TASK_AGENTS`.
 - `Error: the host broker is not configured for this master...` → check
-  `broker_key`/`CLD_BROKER_KEY` config; read-only commands still work.
+  `broker_dir` in the host cld config; read-only commands still work.
 
 ---
 
@@ -307,7 +307,7 @@ Prerequisites: the target repo has `graphql_command` set in `.cld/config.toml`
 - A session container that merely **stopped** (not removed) does *not* get
   its graphql server reaped — `sweep_gql_orphans` keys off container
   existence, not running state (see the comment at
-  `broker/cld-broker.py:sweep_gql_orphans`).
+  `broker/cld_broker/actions/graphql.py:sweep_gql_orphans`).
 
 ### 7.3 Unknown alias / denied raw URL
 
@@ -341,7 +341,7 @@ Prerequisites: the target repo has `graphql_command` set in `.cld/config.toml`
 A userinfo component (`user:pass@host`) ahead of the port-strip let a URL
 like `http://allowed.example:80@evil.com/` bypass the allowlist entirely —
 `allowed.example` matched, but curl actually connected to `evil.com`. Fixed
-by stripping userinfo *before* the port (`broker/cld-broker.py:
+by stripping userinfo *before* the port (`broker/cld_broker/actions/graphql.py:
 check_url_allowlisted`). With `GRAPHQL_URL_ALLOWLIST="allowed.example"`:
 
 | URL | Expected |
@@ -355,14 +355,18 @@ check_url_allowlisted`). With `GRAPHQL_URL_ALLOWLIST="allowed.example"`:
 Verify directly against the function in isolation (no container needed):
 
 ```bash
-python3 -c '
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("b", "broker/cld-broker.py")
-b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
-b.CONF["GRAPHQL_URL_ALLOWLIST"] = "allowed.example"
-b.check_url_allowlisted(sys.argv[1])' "http://allowed.example:80@evil.com/"
+PYTHONPATH=broker python3 -c '
+import sys
+from cld_broker import host
+from cld_broker.actions.graphql import check_url_allowlisted
+from cld_broker.contract import Denied
+host.CONF["GRAPHQL_URL_ALLOWLIST"] = "allowed.example"
+try:
+    check_url_allowlisted(sys.argv[1])
+except Denied as e:
+    print(e); sys.exit(81)' "http://allowed.example:80@evil.com/"
 echo "rc=$?"
-# expect: denied: host 'evil.com' is not in GRAPHQL_URL_ALLOWLIST ...  /  rc=3
+# expect: denied: host 'evil.com' is not in GRAPHQL_URL_ALLOWLIST ...  /  rc=81
 ```
 
 ### 7.6 git+ssh dependency
@@ -690,10 +694,11 @@ containers keep the full read-write checkout until they are recreated.
 
 **Steps**
 
-1. Upgrade cld on the host. Copy the new `broker/cld-broker.py` over the
-   installed one (the path the sshd `ForceCommand` names), then
-   `cld-brokerctl restart`. Until the runner images are rebuilt in step 3, the
-   broker refuses `run-tests` and `graphql start` with exit 3.
+1. Upgrade cld on the host. Run `cld-brokerctl install` to replace the
+   installed entry script and `cld_broker/` package (the path the sshd
+   `ForceCommand` names), then `cld-brokerctl restart`. Until the runner
+   images are rebuilt in step 3, the broker refuses `run-tests` and
+   `graphql start` with exit 81.
 2. `cld build`. It builds the base image `claude-base` first, then the derived
    images `claude-devcontainer` and `claude-run`.
 3. `cd runtests && ./build.sh`, then `cd graphqlserver && ./build.sh`.
@@ -845,7 +850,7 @@ sources.
 - Step 3: `/secrets/.env` comes from the stage dir, not from the repo. `/repo`
   has the eleven store rows. `CapDrop` is `ALL` and `SecurityOpt` holds
   `no-new-privileges`.
-- Step 4 exits 3 with `denied: secrets file <source>: …`. The message names the
+- Step 4 exits 81 with `denied: secrets file <source>: …`. The message names the
   source, not the copy.
 
 ### 10.9 Venv cache per repo
@@ -911,3 +916,82 @@ Old full-checkout containers could write all of these before this change.
   before you run `jj workspace update-stale`: an agent can move the host
   workspace's `@` in the store.
 - Step 5 behaves as before.
+
+## 11. Broker core (per-session keys, request log)
+
+Host checks for `docs/design-broker-core.md` (task 9 of its section 7). Run on
+the **host** and from one real ticket container.
+
+### 11.1 Install, start, run-tests from a ticket
+
+**Steps**
+
+1. `cld-brokerctl install` then `cld-brokerctl restart`.
+2. `cld-brokerctl status` — expect running.
+3. From a ticket container that mounts a repo: `cld broker run-tests -q`.
+
+**Observe / confirm**
+
+- Step 3 runs pytest on the host and streams masked output back; exit 0/1 is
+  pytest's.
+- `ls "$HOME/.cld/broker/sessions/<ticket>"` holds a `key` and `key.pub`;
+  `broker_authorized_keys` has exactly one line for that ticket, starting with
+  `restrict,environment="CLD_BROKER_SESSION=<ticket>"`.
+
+### 11.2 A body naming another session is a bad request
+
+**Steps.** From the same ticket container:
+
+```bash
+EP="${CLD_BROKER_ENDPOINT#*@}"          # host:port (the endpoint carries user@)
+printf '%s' '{"v": 1, "action": "list-containers", "repo": "", "args": [], "session": "t.other"}' |
+  ssh -i /run/secrets/broker-key \
+      -o UserKnownHostsFile=/run/secrets/broker-known-hosts \
+      -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+      -p "${EP##*:}" "${CLD_BROKER_ENDPOINT%@*}" -- request
+echo $?
+```
+
+**Observe / confirm**
+
+- `cld-broker: bad request: request body must have exactly v, action, repo and
+  args`, exit **80**. The body's `session` did not override anything: identity
+  comes only from the key.
+
+### 11.3 A stopped container's key is denied
+
+**Steps.** On the host, after `cld stop <ticket>` (container stopped, not
+removed), use that session's own key:
+
+```bash
+BROKER="${CLD_BROKER_DIR:-$HOME/.cld/broker}"
+GW=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+printf '%s' '{"v": 1, "action": "list-containers", "repo": "", "args": []}' |
+  ssh -i "$BROKER/sessions/<ticket>/key" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o IdentitiesOnly=yes \
+      -p 2222 "$USER@$GW" -- request
+echo $?
+```
+
+(`known_hosts` names `host.docker.internal`, which a container resolves and the
+host usually does not; skip the check for this host-only run.)
+
+**Observe / confirm**
+
+- `cld-broker: denied: no running cld container for session <ticket>`, exit
+  **81**.
+
+### 11.4 The request log shows the three
+
+**Steps.** `cld-brokerctl requests 20`.
+
+**Observe / confirm**
+
+- The run-tests line has `route: "ssh"`, the ticket as `session`, `kind:
+  "ticket"`, `action: "run-tests"`, `outcome: "ok"` (or `failed` with a
+  non-zero `exit`).
+- The spoofed-body line has `outcome: "bad_request"`, `exit: 80`.
+- The stopped-container line has `outcome: "denied"`, `exit: 81`, and a
+  `reason` naming the missing running container.
+- Args and reasons are masked; no `.env` value appears.

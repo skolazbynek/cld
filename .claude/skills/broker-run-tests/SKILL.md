@@ -43,7 +43,10 @@ cld broker run-tests --repo api -k login tests/    # multi-repo ticket
   them. Do not add `-q`: twice-quiet pytest drops the pass/fail count line.
 - Add `-n logical` to run the tests in parallel. Use this for bigger chunks of long testslike integration.
 - The exit code is pytest's: 0 passed, 1 failures, 2 interrupted, 4 usage
-  error, 5 no tests collected.
+  error, 5 no tests collected. The broker's own outcomes use other codes: 80
+  bad request (wire, unknown action, options), 81 denied (identity, repo,
+  store, secrets, revision), 82 the broker or host failed. 83 means a child
+  itself exited 80-83; the original code is on stderr.
 
 ## What is tested
 

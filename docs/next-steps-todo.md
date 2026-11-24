@@ -14,8 +14,9 @@ The host-side brokerctl, script, ssh daemon and the whole design feature should 
 **Done.** One root word, `broker`: host `broker/cld-broker.sh` (the sshd ForceCommand
 dispatcher) + `broker/cld-brokerctl.sh` (operator control) + `/etc/cld/broker.conf`;
 container `cld broker <action>` (`cld/broker.py`, Python -- the generated `host-run`
-shell wrapper is gone); config keys `broker_key` / `broker_endpoint` /
-`broker_known_hosts` (old spellings are a hard error, not a silent broker-off).
+shell wrapper is gone); config keys `broker_dir` / `broker_endpoint` (the pinned
+`known_hosts` lives in `broker_dir`; old spellings are a hard error, not a silent
+broker-off).
 Naming table and operator migration: `docs/design-cld-broker.md` §0.
 
 ## Different CLD clis for host and for container

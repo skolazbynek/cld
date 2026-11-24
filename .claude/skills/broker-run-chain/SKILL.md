@@ -105,7 +105,7 @@ is not live cannot be cancelled.
 
 | Message | What to do |
 |---|---|
-| `the host broker is not configured for this container` | Not wired for this container. Tell the user and stop. |
+| `the cld broker is not configured for this container` | Not wired for this container. Tell the user and stop. |
 | `... is a working-copy commit` | Run `jj new`, pass the parent change. |
 | `must resolve to exactly one change` | Narrow the `-r` revset. |
 | `denied: ...` from the broker | The message names the rule: base outside your tree, repo not mounted, cap reached, bad name. Fix the cause or tell the user. |

@@ -8,10 +8,11 @@ export PATH="/tmp/bin:$PATH"
 
 # The broker client is `cld broker <action>` (cld/broker.py), not a wrapper script:
 # one implementation of the ssh call, shared by the CLI and by everything that
-# reaches the host through it. CLD_BROKER_ENDPOINT is [user@]host:port (default
-# user: zet). See docs/design-cld-broker.md.
-# Same test as cld/broker.py:broker_available -- the client always pins the
-# host key, so without known_hosts every call fails.
+# reaches the host through it. CLD_BROKER_ENDPOINT is user@host:port -- the
+# launcher prefixes the operator's login user when the config has none, and the
+# broker's sshd has no default login. See docs/design-broker-core.md.
+# This checks the endpoint and both mounts; cld/broker.py:broker_available also
+# requires the user@ part, because the client always pins the host key.
 cld_broker_wired() {
     [ -n "${CLD_BROKER_ENDPOINT:-}" ] && [ -f /run/secrets/broker-key ] && [ -f /run/secrets/broker-known-hosts ]
 }

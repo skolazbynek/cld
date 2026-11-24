@@ -58,7 +58,7 @@ probe waits for the server before returning.
 - **`graphql_command` must bind `0.0.0.0`, not `127.0.0.1`** — otherwise the
   port publishes but nothing answers. See `graphqlserver/README.md`.
 - **The MCP only appears in a container that has the broker wired**
-  (`broker_key` set in cld config) and was started from an image built after
+  (`broker_dir` set in cld config) and was started from an image built after
   this change. Adding it inside a container does nothing
   (`imgs/claude-devcontainer/container-init.sh`).
 

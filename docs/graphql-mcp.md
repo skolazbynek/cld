@@ -51,7 +51,7 @@ on, unlike the server's own code, which is materialized fresh at that revision
 every time (`graphqlserver/entrypoint.sh`). The broker reads the file without
 following a symlink. `graphql_port` must be a port number (1-65535) and
 `graphql_health_path` must be a path starting with `/`; otherwise the broker
-refuses the `graphql` op with exit 3.
+refuses the `graphql` op with exit 81.
 
 Editing `cld/mcp/graphql.py` needs `cld build` + a container restart: `cld/`
 is `COPY`'d into the image, not bind-mounted.
