@@ -19,6 +19,7 @@ tomlkit = "^0.15.1"
 pytest = "^8.0"
 
 [tool.pytest.ini_options]
+pythonpath = ["broker"]
 markers = [
     "integration: tests that hit real VCS or filesystem",
     "docker: tests that require a running Docker daemon",

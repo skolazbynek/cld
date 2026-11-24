@@ -1,0 +1,227 @@
+"""Masking, the broker's streams and child processes.
+
+Masking is per complete line: a partial line is held until its newline, the end of the request,
+or 1 MiB (then masked as a chunk; a value split across that boundary can leak, accepted).
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import signal
+import subprocess
+import sys
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from typing import IO, TextIO
+
+from .contract import HostError
+
+# Two host-side filters applied to everything logs/query/introspect return --
+# nothing but run-tests bounds broker output today (docs/impl-graphql-broker-plan.md
+# §6). Deliberately duplicates cld/log.py's mask_secrets() patterns
+# (cross-reference: cld/log.py:_SECRET_KV_RE / _SECRET_PATH_RE / _SECRET_URL_RE) --
+# the broker must not depend on `cld` being importable by the host's python3.
+# Applied line by line, so no pattern ever matches across a newline.
+_MASKS = (
+    (re.compile(r"(TOKEN|KEY|SECRET|PASSWORD)=[^\s,'\"]+", re.IGNORECASE), r"\1=<redacted>"),
+    (re.compile(r"/run/secrets/[A-Za-z0-9._/-]+"), "/run/secrets/<redacted>"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]*@"), r"\1<redacted>@"),
+    (re.compile(r'"(token|key|secret|password)"\s*:\s*"[^"]*"', re.IGNORECASE), r'"\1": "<redacted>"'),
+)
+_LITERAL_MARK = "<redacted:env>"
+# A request's output is masked line by line; this bounds the held partial line.
+_MAX_PENDING = 1 << 20
+
+
+def mask_line(line: str) -> str:
+    for pattern, replacement in _MASKS:
+        line = pattern.sub(replacement, line)
+    return line
+
+
+def mask_output(data: bytes) -> bytes:
+    text = data.decode(errors="surrogateescape")
+    return "\n".join(map(mask_line, text.split("\n"))).encode(errors="surrogateescape")
+
+
+class Masker:
+    """The fixed patterns plus every literal a request learns; longest literal first."""
+
+    def __init__(self) -> None:
+        self._literals: set[str] = set()
+        self._pattern: re.Pattern[str] | None = None
+
+    def add_literals(self, literals: Iterable[str]) -> None:
+        new = {literal for literal in literals if literal}
+        if new - self._literals:
+            self._literals |= new
+            self._pattern = None
+
+    def _literal_pattern(self) -> re.Pattern[str]:
+        if self._pattern is None:
+            ordered = sorted(self._literals, key=len, reverse=True)
+            self._pattern = (re.compile("|".join(re.escape(literal) for literal in ordered))
+                             if ordered else re.compile(r"(?!)"))
+        return self._pattern
+
+    def mask_text(self, text: str) -> str:
+        return self._literal_pattern().sub(_LITERAL_MARK, mask_line(text))
+
+    def mask_bytes(self, data: bytes) -> bytes:
+        return self.mask_text(data.decode(errors="surrogateescape")).encode(errors="surrogateescape")
+
+
+class _MaskingBuffer:
+    """A binary sink that masks complete lines before forwarding them to *target*."""
+
+    def __init__(self, target: IO[bytes], masker: Masker) -> None:
+        self._target = target
+        self._masker = masker
+        self._pending = b""
+
+    def write(self, data: bytes) -> int:
+        self._pending += data
+        while (index := self._pending.find(b"\n")) >= 0:
+            self._emit(self._pending[:index + 1])
+            self._pending = self._pending[index + 1:]
+        if len(self._pending) > _MAX_PENDING:
+            self._emit(self._pending)
+            self._pending = b""
+        return len(data)
+
+    def flush(self) -> None:
+        if self._pending:
+            self._emit(self._pending)
+            self._pending = b""
+        self._target.flush()
+
+    def fileno(self) -> int:
+        return self._target.fileno()
+
+    def _emit(self, data: bytes) -> None:
+        self._target.write(self._masker.mask_bytes(data))
+
+
+class _MaskedText(io.TextIOBase):
+    """A text stream over a masking buffer; `.buffer` serves `print`, `.buffer.write` and the pumps."""
+
+    encoding = "utf-8"
+    errors = "surrogateescape"
+
+    def __init__(self, target: IO[bytes], masker: Masker) -> None:
+        super().__init__()
+        self.buffer = _MaskingBuffer(target, masker)
+
+    def write(self, text: str) -> int:
+        self.buffer.write(text.encode("utf-8", "surrogateescape"))
+        return len(text)
+
+    def flush(self) -> None:
+        self.buffer.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        return self.buffer.fileno()
+
+
+@contextmanager
+def masked_streams(masker: Masker) -> Iterator[None]:
+    """Wrap sys.stdout and sys.stderr for the whole request; nothing else writes fds 1 and 2."""
+    original_out, original_err = sys.stdout, sys.stderr
+    sys.stdout = _MaskedText(original_out.buffer, masker)
+    sys.stderr = _MaskedText(original_err.buffer, masker)
+    try:
+        yield
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            stream.flush()
+        sys.stdout, sys.stderr = original_out, original_err
+
+
+def emit(data: bytes, stream: TextIO) -> None:
+    stream.flush()
+    stream.buffer.write(data)
+    stream.buffer.flush()
+
+
+def cap_output(data: bytes, max_bytes: int, keep: str) -> None:
+    """Cap output to *max_bytes*. `keep`=head for query (the response starts with `data`),
+    `keep`=tail for logs (recent lines matter most). Trailing newlines are dropped before
+    measuring. Truncation notice goes to stderr, never mixed into the capped stdout."""
+    data = data.rstrip(b"\n")
+    if len(data) > max_bytes:
+        print(f"[cld-broker] graphql output truncated to {max_bytes} of {len(data)} bytes "
+              "(raise GRAPHQL_OUTPUT_MAX_BYTES for more)", file=sys.stderr)
+        data = data[:max_bytes] if keep == "head" else data[-max_bytes:]
+    emit(data, sys.stdout)
+
+
+def _stop_child(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out) -> None:
+    try:
+        while line := stream.readline():
+            try:
+                out.write(line)
+                out.flush()
+            except (BrokenPipeError, OSError):
+                _stop_child(proc)
+                return
+    finally:
+        stream.close()
+
+
+def _install_signals(proc: subprocess.Popen[bytes]) -> dict[int, object]:
+    """Stop the child on SIGHUP/SIGTERM; only the main thread may install handlers."""
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    previous: dict[int, object] = {}
+
+    def stopping(signum: int, frame: object) -> None:
+        _stop_child(proc)
+        for signal_number, handler in previous.items():
+            signal.signal(signal_number, handler)  # type: ignore[arg-type]
+        signal.raise_signal(signum)
+
+    for signal_number in (signal.SIGHUP, signal.SIGTERM):
+        previous[signal_number] = signal.signal(signal_number, stopping)
+    return previous
+
+
+def run_child(argv: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None) -> int:
+    """Run *argv* as the broker, pumping its output through the (masked) broker streams.
+
+    Stdin is /dev/null. Returns the child's code, 128 + N for a signal. A missing or
+    non-executable binary raises HostError."""
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=cwd, env=env)
+    except OSError as e:
+        raise HostError(f"{argv[0]}: {e.strerror}") from e
+    assert proc.stdout is not None and proc.stderr is not None
+    pumps = [threading.Thread(target=_pump, args=(proc, proc.stdout, sys.stdout.buffer), daemon=True),
+             threading.Thread(target=_pump, args=(proc, proc.stderr, sys.stderr.buffer), daemon=True)]
+    previous = _install_signals(proc)
+    try:
+        for pump in pumps:
+            pump.start()
+        code = proc.wait()
+        for pump in pumps:
+            pump.join()
+    finally:
+        for signal_number, handler in previous.items():
+            signal.signal(signal_number, handler)  # type: ignore[arg-type]
+    return 128 - code if code < 0 else code
