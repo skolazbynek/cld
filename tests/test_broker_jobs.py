@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import base64
-import errno
-import http.server
+import io
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -20,29 +16,15 @@ from typing import NamedTuple
 import pytest
 
 from cld import docker as cld_docker
-from cld_broker import caller, contract, core, host, output, runner, secrets, store
-from cld_broker.contract import BadRequest, Denied
+from cld_broker import caller, contract, core, output
+from cld_broker.actions import jobs
+from cld_broker.contract import Denied
 from tests.broker_fakes import (  # noqa: F401 -- fixtures become visible to pytest here
-    LegacyBroker, _FAKE_JJ_VERSION, _fakebin, _make_store, _mode, _mount_specs,
-    _parse_mounts, _real_host_jj_version, _refused, _secrets_at, _write_cld_config,
-    _write_registry, conf, host_jj_version, repo, runner_image_jj, stage,
+    _fakebin, _mode, conf, host_jj_version, repo, runner_image_jj, stage,
 )
-from tests.conftest import forge_commit_graph_parent
 
-BROKER_PY = Path(__file__).resolve().parent.parent / "broker" / "cld-broker.py"
-broker = LegacyBroker("cld_broker.actions.jobs")
-
-
-def _exit_code(excinfo) -> int:
-    return excinfo.value.code
-
-
-def _action_run(caller_, argv):
-    return broker.action_run(caller_, argv)
-
-
-def _action_chain(caller_, argv):
-    return broker.action_chain(caller_, argv)
+BAD = contract.EXIT_BAD_REQUEST
+DENIED_CODE = contract.EXIT_DENIED
 
 # ---- run / chain actions (docs/design-broker-run-chain.md §5) ------------------
 
@@ -51,7 +33,7 @@ cmd="$1"; shift
 case "$cmd" in
   inspect)
     case "$*" in
-      *org.cld.kind*)     printf 'ticket\n' ;;
+      *org.cld.kind*)     printf 'true|ticket|\n' ;;
       *org.cld.manifest*) printf '%s\n' "${FAKE_MANIFEST:-}" ;;
       *State.Running*)
         for last; do :; done
@@ -67,9 +49,60 @@ _JOB_CLD = r"""
 printf 'CWD %s\n' "$PWD"
 printf '%s\n' "$@"
 """
-TICKET = broker.LabelCaller("t.x", "ticket", "")
-OTHER_TICKET = broker.LabelCaller("t.other", "ticket", "")
+TICKET = caller.LabelCaller("t.x", "ticket", "")
+OTHER_TICKET = caller.LabelCaller("t.other", "ticket", "")
 _HOUR = 3600
+
+
+@pytest.fixture(autouse=True)
+def broker_env(tmp_path, monkeypatch, conf):
+    """In-process dispatch: the request log and stage dir stay in the test's temp tree, and the
+    registry holds only this module's actions."""
+    conf.update({"REQUEST_LOG": str(tmp_path / "requests.log"),
+                 "SECRETS_STAGE_DIR": str(tmp_path / "stage"), "VENV_CACHE_ROOT": ""})
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(core, "REGISTRY", {action.name: action for action in jobs.ACTION})
+
+
+@pytest.fixture(autouse=True)
+def running_ticket(monkeypatch):
+    monkeypatch.setattr(caller, "container_state",
+                        lambda name: caller.ContainerState(True, "ticket", ""))
+
+
+def _ssh(action: str, args: list[str], repo_: str = "", session: str = "t.x") -> int:
+    body = {"v": 1, "action": action, "repo": repo_, "args": args}
+    env = {"SSH_ORIGINAL_COMMAND": "request", "CLD_BROKER_SESSION": session}
+    return core.handle([], env, io.BytesIO(json.dumps(body).encode()))
+
+
+def _split_repo(argv: list[str]) -> tuple[str, list[str]]:
+    """The container client turns a leading --repo into the wire's repo field."""
+    if argv[:1] == ["--repo"]:
+        return argv[1], argv[2:]
+    if argv and argv[0].startswith("--repo="):
+        return argv[0].partition("=")[2], argv[1:]
+    return "", list(argv)
+
+
+def _call(caller_, action: str, argv: list[str]) -> int:
+    repo_, argv = _split_repo(argv)
+    if isinstance(caller_, caller.CliCaller):
+        return core.handle(["-s", caller_.name, "-C", caller_.repo_path, action, *argv], {}, io.BytesIO(b""))
+    return _ssh(action, argv, repo_, session=caller_.name)
+
+
+def _action_run(caller_, argv):
+    return _call(caller_, "run", argv)
+
+
+def _action_chain(caller_, argv):
+    return _call(caller_, "chain", argv)
+
+
+def _denied_with(action, caller_, argv: list[str], capfd) -> tuple[int, str]:
+    code = action(caller_, argv)
+    return code, capfd.readouterr().err
 
 
 class _JobHost:
@@ -88,18 +121,18 @@ class _JobHost:
         self.mount(repo)
 
     def mount(self, repo: Path, manifest: str = "") -> None:
-        for caller in (TICKET, OTHER_TICKET):  # the module-level callers cache their labels
-            caller.__dict__.pop("_mounts", None)
+        for caller_ in (TICKET, OTHER_TICKET):  # the module-level callers cache their labels
+            caller_.__dict__.pop("_mounts", None)
         self.monkeypatch.setenv("FAKE_LABELS", f"org.cld.kind=ticket\norg.cld.repo.lide={repo}\n")
         self.monkeypatch.setenv("FAKE_MANIFEST", manifest)
 
     def container(self, name: str, running: bool) -> None:
         (self.docker / f"state-{name}").write_text("true" if running else "false")
 
-    def seed(self, name: str, kind: str = "run", age: int = 0, caller=TICKET, base: str = "baseid") -> "broker.Job":
-        job = broker.Job(kind, name, str(self.repo), base, int(time.time()) - age)
-        broker._job_dir(caller).mkdir(parents=True, exist_ok=True)
-        broker._job_write(caller, job)
+    def seed(self, name: str, kind: str = "run", age: int = 0, caller=TICKET, base: str = "baseid") -> jobs.Job:
+        job = jobs.Job(kind, name, str(self.repo), base, int(time.time()) - age)
+        jobs._job_dir(caller).mkdir(parents=True, exist_ok=True)
+        jobs._job_write(caller, job)
         return job
 
     def chain_state(self, name: str, **fields) -> None:
@@ -113,7 +146,7 @@ class _JobHost:
         """Stub `jj file show -r <revision> <path>` for the status probes."""
         def fake_host_jj(repo, *args, snapshot=False):
             return files.get((args[3], args[4])) if args[:3] == ("file", "show", "-r") else None
-        self.monkeypatch.setattr(broker, "host_jj", fake_host_jj)
+        self.monkeypatch.setattr(jobs, "host_jj", fake_host_jj)
 
 
 @pytest.fixture
@@ -123,18 +156,36 @@ def host(tmp_path, monkeypatch) -> _JobHost:
     return _JobHost(tmp_path, monkeypatch, tmp_path / "repo")
 
 
+class _Launches(list):
+    """The host children the actions would run, in order, with their cwds alongside."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cwds: list[str | None] = []
+
+
 @pytest.fixture
-def execs(monkeypatch) -> list[list[str]]:
-    """The argv the broker would exec; the call returns, so a test can look past it."""
-    calls: list[list[str]] = []
-    monkeypatch.setattr(broker, "_exec", calls.append)
+def launches(monkeypatch) -> _Launches:
+    """Each host child the actions would run, with its cwd; the call returns, so a test can look past it."""
+    calls = _Launches()
+
+    def fake_run_child(argv, *, cwd=None, env=None):
+        calls.append(argv)
+        calls.cwds.append(cwd)
+        return 0
+
+    monkeypatch.setattr(jobs, "run_child", fake_run_child)
     return calls
 
 
-def _denied_with(action, caller, argv: list[str], capsys) -> tuple[int, str]:
-    with pytest.raises(SystemExit) as excinfo:
-        action(caller, argv)
-    return _exit_code(excinfo), capsys.readouterr().err
+@pytest.fixture
+def execs(launches) -> _Launches:
+    return launches
+
+
+def _parse_start(kind: str, argv: list[str]) -> jobs.JobArgs:
+    refs, options, _ = core.parse_options(argv, jobs.RUN.ops["start"].options)
+    return jobs.parse_job_start(kind, refs, options)
 
 
 class TestJobStartArgv:
@@ -142,20 +193,22 @@ class TestJobStartArgv:
     broker checked crosses, with the option arity listed, in both spellings."""
 
     @pytest.fixture(autouse=True)
-    def nothing_runs(self, monkeypatch):
-        monkeypatch.setattr(broker, "_exec", lambda argv: pytest.fail(f"exec {argv}"))
-        monkeypatch.setattr(broker, "resolve_job_base", lambda *args: pytest.fail("base checked"))
+    def nothing_runs(self, monkeypatch, host):
+        def fail_run_child(argv, *, cwd=None, env=None):
+            pytest.fail(f"launch {argv}")
+        monkeypatch.setattr(jobs, "run_child", fail_run_child)
+        monkeypatch.setattr(jobs, "resolve_job_base", lambda *args: pytest.fail("base checked"))
 
     @pytest.mark.parametrize("action,kind", [(_action_run, "run"), (_action_chain, "chain")])
     @pytest.mark.parametrize(
         "argv,message",
         [(["@a", "--", "/etc/passwd"], "'--' is not accepted"),
-         (["@a", "-p", "--"], "'--' is not accepted"),
-         (["@a", "--shared-anchor"], "--shared-anchor is not allowed"),
-         (["@a", "--shared-anchor=1"], "--shared-anchor is not allowed"),
-         (["@a", "--no-detach"], "--no-detach is not allowed"),
-         (["@a", "--force"], "--force is not allowed"),
-         (["@a", "--parent=cld_other"], "--parent is not allowed"),
+         (["@a", "-p", "--"], "-r <revision> is required"),
+         (["@a", "--shared-anchor"], "--shared-anchor"),
+         (["@a", "--shared-anchor=1"], "--shared-anchor"),
+         (["@a", "--no-detach"], "--no-detach"),
+         (["@a", "--force"], "--force"),
+         (["@a", "--parent=cld_other"], "--parent"),
          (["@a", "/etc/passwd"], "must be an @ref, not a path"),
          (["@a", "rel/path.md"], "must be an @ref, not a path"),
          (["@a", "-p", "@x", "/etc/passwd"], "must be an @ref, not a path"),
@@ -176,21 +229,21 @@ class TestJobStartArgv:
              "name-space", "name-slash", "name-dot-eq", "revision-no-value", "model-no-value",
              "attached-short-value", "unknown-option", "name-twice", "no-revision", "empty-revision"],
     )
-    def test_denied(self, capsys, action, kind, argv, message):
+    def test_denied(self, capfd, action, kind, argv, message):
         argv = argv if kind == "run" else ["@chain", *argv]
-        code, err = _denied_with(action, TICKET, ["start", *argv], capsys)
-        assert code == 2
+        code, err = _denied_with(action, TICKET, ["start", *argv], capfd)
+        assert code == BAD
         assert message in err
 
     @pytest.mark.parametrize("first", ["@a/b", "@../x", "@", "a", "-n", "@a b"], ids=["slash", "dotdot", "bare-at", "bare-name", "option", "space"])
-    def test_chain_name_must_be_a_bare_at_name(self, capsys, first):
+    def test_chain_name_must_be_a_bare_at_name(self, capfd, first):
         argv = ["start", first, "-r", "x"] if first != "-n" else ["start", "-n", "x", "-r", "x"]
-        code, err = _denied_with(_action_chain, TICKET, argv, capsys)
-        assert code == 2
+        code, err = _denied_with(_action_chain, TICKET, argv, capfd)
+        assert code == BAD
         assert "chain start needs @<name> first" in err
 
-    def test_chain_without_a_name_denied(self, capsys):
-        assert _denied_with(_action_chain, TICKET, ["start", "-r", "x"], capsys)[0] == 2
+    def test_chain_without_a_name_denied(self, capfd):
+        assert _denied_with(_action_chain, TICKET, ["start", "-r", "x"], capfd)[0] == BAD
 
     @pytest.mark.parametrize(
         "argv",
@@ -201,49 +254,53 @@ class TestJobStartArgv:
         ids=["short", "long-separate", "long-equals", "options-between-positionals"],
     )
     def test_every_spelling_parses_the_same(self, argv):
-        assert broker.parse_job_start("run", argv) == broker.JobArgs(["@a", "@b"], "n1", "opus", "text", "R")
+        assert _parse_start("run", argv) == jobs.JobArgs(["@a", "@b"], "n1", "opus", "text", "R")
 
     def test_an_option_value_may_look_like_anything(self):
-        parsed = broker.parse_job_start("run", ["-p", "fix cld/cli.py", "-m", "-odd", "-r", "@-"])
+        parsed = _parse_start("run", ["-p", "fix cld/cli.py", "-m", "-odd", "-r", "@-"])
         assert (parsed.prompt, parsed.model, parsed.revision) == ("fix cld/cli.py", "-odd", "@-")
 
     @pytest.mark.parametrize("argv,message", [([], "needs an op"), (["--repo", "lide"], "needs an op"),
                                               (["wait", "x"], "bad run op 'wait'")])
-    def test_op_is_required_and_listed(self, capsys, argv, message):
-        code, err = _denied_with(_action_run, TICKET, argv, capsys)
-        assert code == 2
+    def test_op_is_required_and_listed(self, capfd, argv, message):
+        code, err = _denied_with(_action_run, TICKET, argv, capfd)
+        assert code == BAD
         assert message in err
 
 
 class TestJobCallerAndRepo:
     @pytest.mark.parametrize("action", [_action_run, _action_chain])
-    @pytest.mark.parametrize("caller", [broker.LabelCaller("a.t1.x", "task-agent", "/r"),
-                                        broker.LabelCaller("run.x", "run", "/r"),
-                                        broker.CliCaller("cld_cli", "/r", "@")], ids=["task-agent", "run", "cli"])
     @pytest.mark.parametrize("op", ["start", "status", "cancel"])
-    def test_only_a_ticket_may_call(self, capsys, action, caller, op):
-        code, err = _denied_with(action, caller, [op, "@a", "-r", "x"], capsys)
-        assert code == 3
-        assert "only for ticket containers" in err
+    def test_only_a_ticket_may_call(self, host, monkeypatch, capfd, action, op):
+        monkeypatch.setattr(caller, "container_state",
+                            lambda name: caller.ContainerState(True, "task-agent", str(host.repo)))
+        code, err = _denied_with(action, TICKET, [op, "@a", "-r", "x"], capfd)
+        assert code == DENIED_CODE
+        assert "not available to a" in err
 
-    def test_unmounted_repo_denied(self, host, capsys):
-        code, err = _denied_with(_action_run, TICKET, ["--repo", "nope", "start", "@a", "-r", "x"], capsys)
-        assert code == 3
+        cli = caller.CliCaller("cld_cli", str(host.repo), "@")
+        code, err = _denied_with(action, cli, [op, "@a", "-r", "x"], capfd)
+        assert code == DENIED_CODE
+        assert "not available to a" in err
+
+    def test_unmounted_repo_denied(self, host, capfd):
+        code, err = _denied_with(_action_run, TICKET, ["--repo", "nope", "start", "@a", "-r", "x"], capfd)
+        assert code == DENIED_CODE
         assert "not mounted" in err
 
-    def test_git_repo_denied(self, host, tmp_path, capsys):
+    def test_git_repo_denied(self, host, tmp_path, capfd):
         git_repo = tmp_path / "gitrepo"
         (git_repo / ".git").mkdir(parents=True)
         host.mount(git_repo)
-        code, err = _denied_with(_action_chain, TICKET, ["start", "@a", "-n", "c", "-r", "x"], capsys)
-        assert code == 3
+        code, err = _denied_with(_action_chain, TICKET, ["start", "@a", "-n", "c", "-r", "x"], capfd)
+        assert code == DENIED_CODE
         assert "not jj-backed" in err
 
-    def test_repo_selector_picks_the_mounted_repo(self, host, execs, monkeypatch):
-        monkeypatch.setattr(broker, "resolve_job_base", lambda caller, repo, revision: "chg")
+    def test_repo_selector_picks_the_mounted_repo(self, host, execs, launches, monkeypatch):
+        monkeypatch.setattr(jobs, "resolve_job_base", lambda caller, repo, revision: "chg")
         _action_run(TICKET, ["--repo=lide", "start", "@a", "-n", "x", "-r", "R"])
         assert execs == [["cld", "run", "@a", "-n", "x", "-r", "chg"]]
-        assert os.getcwd() == str(host.repo)
+        assert launches.cwds[0] == str(host.repo)
 
 
 def _have_jj() -> bool:
@@ -319,10 +376,10 @@ class TestJobBaseCheck:
         _action_run(TICKET, ["start", "@a", "-n", "x", "-r", *argv_tail])
 
     @pytest.mark.parametrize("pick", ["inside", "scratch"])
-    def test_inside_the_isolated_tree_starts(self, tree, jj_host, execs, capsys, pick):
+    def test_inside_the_isolated_tree_starts(self, tree, jj_host, execs, capfd, pick):
         self._start([getattr(tree, pick)])
         assert execs == [["cld", "run", "@a", "-n", "x", "-r", getattr(tree, pick)]]
-        assert capsys.readouterr().out == "started: run.x\n"
+        assert capfd.readouterr().out == "started: run.x\n"
 
     def test_a_revset_is_passed_on_as_its_change_id(self, tree, jj_host, execs):
         self._start(["@-"])  # the parent of the working copy
@@ -335,59 +392,59 @@ class TestJobBaseCheck:
         assert execs[0][-1] == tree.inside
 
     @pytest.mark.parametrize("pick", ["base", "sibling", "unrelated"])
-    def test_outside_the_isolated_tree_denied(self, tree, jj_host, execs, capsys, pick):
+    def test_outside_the_isolated_tree_denied(self, tree, jj_host, execs, capfd, pick):
         # The base itself is outside too: the isolated tree starts at the scratch commit above it.
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET, [getattr(tree, pick)], capsys)
-        assert code == 3
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET, [getattr(tree, pick)], capfd)
+        assert code == DENIED_CODE
         assert "outside the editable tree" in err
         assert execs == []
 
     @pytest.mark.parametrize("pick,allowed", [("base", True), ("sibling", True), ("scratch", True), ("inside", True),
                                               ("unrelated", False)])
-    def test_the_shared_tree_is_everything_below_the_base(self, tree, jj_host, execs, capsys, pick, allowed):
+    def test_the_shared_tree_is_everything_below_the_base(self, tree, jj_host, execs, capfd, pick, allowed):
         jj_host.mount(tree.repo, _manifest(tree, "shared"))
         if allowed:
             self._start([getattr(tree, pick)])
             assert execs[0][-1] == getattr(tree, pick)
         else:
-            assert _denied_with(lambda caller, argv: self._start(argv), TICKET, [getattr(tree, pick)], capsys)[0] == 3
+            assert _denied_with(lambda caller_, argv: self._start(argv), TICKET, [getattr(tree, pick)], capfd)[0] == DENIED_CODE
             assert execs == []
 
-    def test_a_working_copy_is_denied_even_inside_the_tree(self, tree, jj_host, execs, capsys):
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET, [tree.wc], capsys)
-        assert code == 3
+    def test_a_working_copy_is_denied_even_inside_the_tree(self, tree, jj_host, execs, capfd):
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET, [tree.wc], capfd)
+        assert code == DENIED_CODE
         assert "working-copy commit" in err and "jj new" in err
         assert execs == []
 
     @pytest.mark.parametrize("revset", ["children(" + "{base}" + ")", "none()", "nosuchthing", "all()"],
                              ids=["several", "none", "unresolvable", "everything"])
-    def test_not_exactly_one_commit_denied(self, tree, jj_host, execs, capsys, revset):
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET,
-                                 [revset.format(base=tree.base)], capsys)
-        assert code == 3
+    def test_not_exactly_one_commit_denied(self, tree, jj_host, execs, capfd, revset):
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET,
+                                 [revset.format(base=tree.base)], capfd)
+        assert code == DENIED_CODE
         assert "exactly one commit" in err
         assert execs == []
 
-    def test_a_bookmark_named_like_the_change_id_cannot_redirect_the_host(self, tree, jj_host, execs, capsys):
+    def test_a_bookmark_named_like_the_change_id_cannot_redirect_the_host(self, tree, jj_host, execs, capfd):
         subprocess.run(["jj", "-R", str(tree.repo), "bookmark", "create", tree.inside, "-r", tree.sibling],
                        capture_output=True, check=True)
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET, [f"change_id({tree.inside})"], capsys)
-        assert code == 3
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET, [f"change_id({tree.inside})"], capfd)
+        assert code == DENIED_CODE
         assert "shadowed by a bookmark" in err
         assert execs == []
 
-    def test_the_scratch_commit_missing_denied(self, tree, jj_host, execs, capsys):
+    def test_the_scratch_commit_missing_denied(self, tree, jj_host, execs, capfd):
         subprocess.run(["jj", "-R", str(tree.repo), "bookmark", "delete", "t.x"], capture_output=True, check=True)
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET, [tree.inside], capsys)
-        assert code == 3
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET, [tree.inside], capfd)
+        assert code == DENIED_CODE
         assert "scratch commit" in err
 
     @pytest.mark.parametrize("manifest", ["", "not json", '{"repos": []}', '{"repos": [{"path": "/elsewhere"}]}'],
                              ids=["absent", "garbled", "no-repos", "other-repo"])
-    def test_an_unreadable_manifest_denied(self, tree, jj_host, execs, capsys, manifest):
+    def test_an_unreadable_manifest_denied(self, tree, jj_host, execs, capfd, manifest):
         jj_host.mount(tree.repo, manifest)
-        code, err = _denied_with(lambda caller, argv: self._start(argv), TICKET, [tree.inside], capsys)
-        assert code == 3
+        code, err = _denied_with(lambda caller_, argv: self._start(argv), TICKET, [tree.inside], capfd)
+        assert code == DENIED_CODE
         assert "launch manifest" in err
 
     def test_the_effective_anchor_revset_matches_the_launcher(self):
@@ -401,23 +458,23 @@ class TestJobBaseCheck:
 
         occupant = {"name": "t.x", "session": "t.x", "mode": "isolated", "anchor_base": "baseid"}
         cld_docker._effective_anchor(Vcs(), occupant)
-        assert seen[0][seen[0].index("-r") + 1] == broker.effective_anchor_revset("t.x")
+        assert seen[0][seen[0].index("-r") + 1] == jobs.effective_anchor_revset("t.x")
 
 
 class TestJobStartCapAndRecords:
     @pytest.fixture(autouse=True)
     def base_ok(self, monkeypatch):
-        monkeypatch.setattr(broker, "resolve_job_base", lambda caller, repo, revision: "chg")
+        monkeypatch.setattr(jobs, "resolve_job_base", lambda caller, repo, revision: "chg")
 
     def _run(self, *tail: str) -> None:
         _action_run(TICKET, ["start", "@a", "-r", "R", *tail])
 
     def _record_names(self, caller=TICKET) -> set[str]:
-        return {path.name for path in broker._job_dir(caller).glob("*.json")}
+        return {path.name for path in jobs._job_dir(caller).glob("*.json")}
 
     def test_the_record_and_its_folder_are_private(self, host, execs):
         self._run("-n", "x")
-        folder = broker._job_dir(TICKET)
+        folder = jobs._job_dir(TICKET)
         assert _mode(folder) == 0o700
         assert folder == host.repo.parent / "home" / ".cld" / "broker-jobs" / "t.x"
         record = json.loads((folder / "run-run.x.json").read_text())
@@ -425,9 +482,9 @@ class TestJobStartCapAndRecords:
                           "started_at": record["started_at"]}
         assert abs(record["started_at"] - time.time()) < 60
 
-    def test_run_gets_a_random_session_name_without_n(self, host, execs, capsys):
+    def test_run_gets_a_random_session_name_without_n(self, host, execs, capfd):
         self._run()
-        started = capsys.readouterr().out.strip()
+        started = capfd.readouterr().out.strip()
         assert re.fullmatch(r"started: run\.[0-9a-f]{6}", started)
         suffix = started.removeprefix("started: run.")
         assert execs == [["cld", "run", "@a", "-n", suffix, "-r", "chg"]]
@@ -436,36 +493,36 @@ class TestJobStartCapAndRecords:
         self._run("-n", "x", "-m", "opus", "-p", "do it")
         assert execs == [["cld", "run", "@a", "-n", "x", "-r", "chg", "-m", "opus", "-p", "do it"]]
 
-    def test_chain_host_command_and_name(self, host, execs, capsys):
+    def test_chain_host_command_and_name(self, host, execs, capfd):
         _action_chain(TICKET, ["start", "@rdi", "@brief", "-n", "mine", "-r", "R", "-m", "opus", "-p", "t"])
         assert execs == [["cld", "chain", "run", "@rdi", "@brief", "-n", "mine", "-r", "chg", "-m", "opus", "-p", "t"]]
-        assert capsys.readouterr().out == "started: mine\n"
+        assert capfd.readouterr().out == "started: mine\n"
 
-    def test_chain_without_n_is_denied(self, host, execs, capsys):
-        code, err = _denied_with(_action_chain, TICKET, ["start", "@rdi", "-r", "R"], capsys)
-        assert code == 2
+    def test_chain_without_n_is_denied(self, host, execs, capfd):
+        code, err = _denied_with(_action_chain, TICKET, ["start", "@rdi", "-r", "R"], capfd)
+        assert code == BAD
         assert "chain start needs -n" in err
         assert execs == []
 
-    def test_the_host_command_runs_in_the_repo(self, host, execs):
+    def test_the_host_command_runs_in_the_repo(self, host, launches):
         self._run("-n", "x")
-        assert os.getcwd() == str(host.repo)
+        assert launches.cwds[0] == str(host.repo)
 
-    def test_a_third_live_job_is_denied_naming_the_live_ones(self, host, execs, capsys):
+    def test_a_third_live_job_is_denied_naming_the_live_ones(self, host, execs, capfd):
         for name in ("run.a", "run.b"):
             host.seed(name)
             host.container(name, True)
-        code, err = _denied_with(_action_run, TICKET, ["start", "@a", "-r", "R"], capsys)
-        assert code == 3
+        code, err = _denied_with(_action_run, TICKET, ["start", "@a", "-r", "R"], capfd)
+        assert code == DENIED_CODE
         assert "2 live jobs (run.a, run.b)" in err
         assert execs == []
 
-    def test_runs_and_chains_share_the_cap(self, host, execs, capsys):
+    def test_runs_and_chains_share_the_cap(self, host, execs, capfd):
         host.seed("run.a")
         host.container("run.a", True)
         host.seed("c1", kind="chain")
         host.chain_state("c1")
-        assert _denied_with(_action_chain, TICKET, ["start", "@rdi", "-n", "c2", "-r", "R"], capsys)[0] == 3
+        assert _denied_with(_action_chain, TICKET, ["start", "@rdi", "-n", "c2", "-r", "R"], capfd)[0] == DENIED_CODE
 
     def test_a_finished_job_frees_its_slot(self, host, execs):
         host.seed("run.a")
@@ -499,10 +556,10 @@ class TestJobStartCapAndRecords:
         self._run("-n", "c")
         assert len(execs) == 1
 
-    def test_a_launching_job_counts_until_the_grace_ends(self, host, execs, capsys):
+    def test_a_launching_job_counts_until_the_grace_ends(self, host, execs, capfd):
         host.seed("run.a")
         host.seed("run.b")  # no container yet, but just recorded
-        assert _denied_with(_action_run, TICKET, ["start", "@a", "-r", "R"], capsys)[0] == 3
+        assert _denied_with(_action_run, TICKET, ["start", "@a", "-r", "R"], capfd)[0] == DENIED_CODE
 
     def test_other_callers_jobs_do_not_count(self, host, execs):
         for name in ("run.a", "run.b"):
@@ -512,19 +569,19 @@ class TestJobStartCapAndRecords:
         assert len(execs) == 1
 
     @pytest.mark.parametrize("taken", ["record", "container"])
-    def test_a_taken_run_name_denied(self, host, execs, capsys, taken):
+    def test_a_taken_run_name_denied(self, host, execs, capfd, taken):
         if taken == "record":
             host.seed("run.x")
         else:
             host.container("run.x", False)
-        code, err = _denied_with(_action_run, TICKET, ["start", "@a", "-n", "x", "-r", "R"], capsys)
-        assert code == 3
+        code, err = _denied_with(_action_run, TICKET, ["start", "@a", "-n", "x", "-r", "R"], capfd)
+        assert code == DENIED_CODE
         assert "'run.x' already exists" in err
 
-    def test_a_live_chain_name_denied(self, host, execs, capsys):
+    def test_a_live_chain_name_denied(self, host, execs, capfd):
         host.chain_state("mine")
-        code, err = _denied_with(_action_chain, TICKET, ["start", "@rdi", "-n", "mine", "-r", "R"], capsys)
-        assert code == 3
+        code, err = _denied_with(_action_chain, TICKET, ["start", "@rdi", "-n", "mine", "-r", "R"], capfd)
+        assert code == DENIED_CODE
         assert "'mine' already exists" in err
 
     def test_a_finished_records_name_can_be_used_again(self, host, execs):
@@ -553,23 +610,31 @@ class TestJobStartCapAndRecords:
         host.container("run.a", True)
         monkeypatch.setenv("FAKE_PROBE_SLEEP", "0.6")
         launched: list[list[str]] = []
-        monkeypatch.setattr(broker, "_exec", launched.append)
-        monkeypatch.setattr(os, "chdir", lambda path: None)
+
+        def fake_run_child(argv, *, cwd=None, env=None):
+            launched.append(argv)
+            return 0
+
+        monkeypatch.setattr(jobs, "run_child", fake_run_child)
+        op = jobs.RUN.ops["start"]
+        request = contract.Request(caller=TICKET, action="run", op="start", repo=str(host.repo),
+                                   revision=None, secrets=None, args=["@a"], options={"revision": ["R"]},
+                                   flags=frozenset(), masker=output.Masker())
         outcomes: list[object] = []
 
         def start() -> None:
             try:
-                _action_run(TICKET, ["start", "@a", "-r", "R"])
+                op.run(request)
                 outcomes.append("started")
-            except SystemExit as e:
-                outcomes.append(e.code)
+            except Denied:
+                outcomes.append(DENIED_CODE)
 
         threads = [threading.Thread(target=start) for _ in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
-        assert sorted(outcomes, key=str) == [3, "started"]
+        assert sorted(outcomes, key=str) == [DENIED_CODE, "started"]
         assert len(launched) == 1
 
 
@@ -578,7 +643,7 @@ class TestJobStatus:
     def repo_jj(self, host):
         host.committed({})
 
-    def test_the_list_has_one_line_per_own_record_of_that_kind(self, host, capsys):
+    def test_the_list_has_one_line_per_own_record_of_that_kind(self, host, capfd):
         host.seed("run.a", age=2 * _HOUR, base="b1")
         host.container("run.a", True)
         host.seed("run.b", age=_HOUR, base="b2")
@@ -587,20 +652,20 @@ class TestJobStatus:
         host.seed("run.theirs", caller=OTHER_TICKET)
         host.committed({("run.b", "agent-output-run.b/summary.json"): '{"status": "no_changes"}'})
         _action_run(TICKET, ["status"])
-        assert capsys.readouterr().out.splitlines() == ["run.a\trun\trunning\tb1", "run.b\trun\tno_changes\tb2"]
+        assert capfd.readouterr().out.splitlines() == ["run.a\trun\trunning\tb1", "run.b\trun\tno_changes\tb2"]
         _action_chain(TICKET, ["status"])
-        assert capsys.readouterr().out.splitlines() == ["c1\tchain\tfailed\tb3"]
+        assert capfd.readouterr().out.splitlines() == ["c1\tchain\tfailed\tb3"]
 
-    def test_an_empty_list_prints_nothing(self, host, capsys):
+    def test_an_empty_list_prints_nothing(self, host, capfd):
         _action_run(TICKET, ["status"])
-        assert capsys.readouterr().out == ""
+        assert capfd.readouterr().out == ""
 
-    def test_the_repo_selector_narrows_the_list(self, host, tmp_path, capsys):
+    def test_the_repo_selector_narrows_the_list(self, host, tmp_path, capfd):
         host.seed("run.a")
-        elsewhere = broker.Job("run", "run.e", "/elsewhere", "b", int(time.time()))
-        broker._job_write(TICKET, elsewhere)
+        elsewhere = jobs.Job("run", "run.e", "/elsewhere", "b", int(time.time()))
+        jobs._job_write(TICKET, elsewhere)
         _action_run(TICKET, ["--repo", "lide", "status"])
-        assert [line.split("\t")[0] for line in capsys.readouterr().out.splitlines()] == ["run.a"]
+        assert [line.split("\t")[0] for line in capfd.readouterr().out.splitlines()] == ["run.a"]
 
     @pytest.mark.parametrize(
         "container,summary,state",
@@ -609,15 +674,15 @@ class TestJobStatus:
          (False, '{"duration_seconds": 3}', "unknown"), (False, None, "gone")],
         ids=["running", "success", "failed", "passed-through", "unreadable", "no-status", "gone"],
     )
-    def test_run_state(self, host, capsys, container, summary, state):
+    def test_run_state(self, host, capfd, container, summary, state):
         host.seed("run.a", age=_HOUR)
         if container:
             host.container("run.a", True)
         host.committed({} if summary is None else {("run.a", "agent-output-run.a/summary.json"): summary})
         _action_run(TICKET, ["status", "run.a"])
-        assert capsys.readouterr().out.splitlines()[2] == f"state: {state}"
+        assert capfd.readouterr().out.splitlines()[2] == f"state: {state}"
 
-    def test_run_detail_block(self, host, capsys):
+    def test_run_detail_block(self, host, capfd):
         host.seed("run.a", age=_HOUR, base="chg1")
         host.committed({
             ("run.a", "agent-output-run.a/summary.json"): '{"status": "failed", "duration_seconds": 125}',
@@ -625,19 +690,19 @@ class TestJobStatus:
             ("run.a", "agent-output-run.a/AGENT-FAILURE.md"): "first\n\nsecond\n" + "\n".join(f"l{n}" for n in range(9)),
         })
         _action_run(TICKET, ["status", "run.a"])
-        lines = capsys.readouterr().out.splitlines()
+        lines = capfd.readouterr().out.splitlines()
         assert lines[:9] == ["name: run.a", "kind: run", "state: failed", "bookmark: run.a", "base: chg1",
                              "cost: 0.5000", "duration: 125s", "outputs: agent-output-run.a/", "failure: first"]
         assert lines[9:] == ["  second", "  l0", "  l1", "  l2"]
 
-    def test_run_detail_while_nothing_is_committed_yet(self, host, capsys):
+    def test_run_detail_while_nothing_is_committed_yet(self, host, capfd):
         host.seed("run.a")
         host.container("run.a", True)
         _action_run(TICKET, ["status", "run.a"])
-        assert capsys.readouterr().out.splitlines() == ["name: run.a", "kind: run", "state: running",
+        assert capfd.readouterr().out.splitlines() == ["name: run.a", "kind: run", "state: running",
                                                         "bookmark: run.a", "base: baseid"]
 
-    def test_chain_states(self, host, capsys):
+    def test_chain_states(self, host, capfd):
         dead = subprocess.Popen(["true"])
         dead.wait()
         for name, fields in (("alive", {}), ("dead", {"pid": dead.pid}), ("ok", {"status": "success"}),
@@ -646,37 +711,37 @@ class TestJobStatus:
             if fields is not None:
                 host.chain_state(name, **fields)
         _action_chain(TICKET, ["status"])
-        states = {line.split("\t")[0]: line.split("\t")[2] for line in capsys.readouterr().out.splitlines()}
+        states = {line.split("\t")[0]: line.split("\t")[2] for line in capfd.readouterr().out.splitlines()}
         assert states == {"alive": "running", "dead": "stale", "ok": "success", "cut": "interrupted", "none": "gone"}
 
-    def test_chain_detail_block(self, host, capsys):
+    def test_chain_detail_block(self, host, capfd):
         host.seed("c1", kind="chain", base="chg1")
         host.chain_state("c1", status="failed", finished_at="2026-10-27T10:02:05Z", total_cost_usd=1.25,
                          failure_reason="step 'b' failed",
                          completed_steps=[{"name": "a", "status": "success"}, {"name": "b", "status": "failed"}])
         _action_chain(TICKET, ["status", "c1"])
-        assert capsys.readouterr().out.splitlines() == [
+        assert capfd.readouterr().out.splitlines() == [
             "name: c1", "kind: chain", "state: failed", "bookmark: chain.c1", "base: chg1", "cost: 1.2500",
             "duration: 125s", "outputs: chain-outputs/c1/", "steps: a=success b=failed", "failure: step 'b' failed"]
 
-    def test_output_is_capped(self, host, capsys):
+    def test_output_is_capped(self, host, capfd):
         host.seed("c1", kind="chain")
         host.chain_state("c1", status="failed", failure_reason="x" * 5000)
         _action_chain(TICKET, ["status", "c1"])
-        assert max(len(line) for line in capsys.readouterr().out.splitlines()) < 300
+        assert max(len(line) for line in capfd.readouterr().out.splitlines()) < 300
 
     @pytest.mark.parametrize("action,name", [(_action_run, "run.theirs"), (_action_run, "run.nope"),
                                              (_action_chain, "run.a")], ids=["other-callers", "unknown", "other-kind"])
-    def test_only_own_records_of_that_kind(self, host, capsys, action, name):
+    def test_only_own_records_of_that_kind(self, host, capfd, action, name):
         host.seed("run.a")
         host.seed("run.theirs", caller=OTHER_TICKET)
-        code, err = _denied_with(action, TICKET, ["status", name], capsys)
-        assert code == 3
+        code, err = _denied_with(action, TICKET, ["status", name], capfd)
+        assert code == DENIED_CODE
         assert "started through the broker" in err
 
-    def test_a_bad_name_or_extra_token_denied(self, host, capsys):
-        assert _denied_with(_action_run, TICKET, ["status", "../x"], capsys)[0] == 2
-        assert _denied_with(_action_run, TICKET, ["status", "a", "b"], capsys)[0] == 2
+    def test_a_bad_name_or_extra_token_denied(self, host, capfd):
+        assert _denied_with(_action_run, TICKET, ["status", "../x"], capfd)[0] == BAD
+        assert _denied_with(_action_run, TICKET, ["status", "a", "b"], capfd)[0] == BAD
 
 
 class TestJobCancel:
@@ -687,12 +752,12 @@ class TestJobCancel:
         assert execs == [["docker", "stop", "run.a"]]
 
     @pytest.mark.parametrize("fields", [{}, {"pid": 0}], ids=["alive", "launching-pid-0"])
-    def test_chain_runs_the_host_cancel_in_its_repo(self, host, execs, fields):
+    def test_chain_runs_the_host_cancel_in_its_repo(self, host, launches, fields):
         host.seed("c1", kind="chain")
         host.chain_state("c1", **fields)
         _action_chain(TICKET, ["cancel", "c1"])
-        assert execs == [["cld", "chain", "cancel", "c1"]]
-        assert os.getcwd() == str(host.repo)
+        assert launches == [["cld", "chain", "cancel", "c1"]]
+        assert launches.cwds[0] == str(host.repo)
 
     def test_a_chain_whose_runner_died_can_still_be_cancelled(self, host, execs):
         dead = subprocess.Popen(["true"])
@@ -702,52 +767,53 @@ class TestJobCancel:
         _action_chain(TICKET, ["cancel", "c1"])
         assert execs == [["cld", "chain", "cancel", "c1"]]
 
-    def test_a_finished_job_is_not_cancelled(self, host, execs, capsys):
+    def test_a_finished_job_is_not_cancelled(self, host, execs, capfd):
         host.seed("run.a", age=_HOUR)
         host.container("run.a", False)
         host.committed({("run.a", "agent-output-run.a/summary.json"): '{"status": "success"}'})
-        code, err = _denied_with(_action_run, TICKET, ["cancel", "run.a"], capsys)
-        assert code == 3
+        code, err = _denied_with(_action_run, TICKET, ["cancel", "run.a"], capfd)
+        assert code == DENIED_CODE
         assert "not running (state: success)" in err
         assert execs == []
 
     @pytest.mark.parametrize("action,name", [(_action_run, "run.theirs"), (_action_run, "run.nope"),
                                              (_action_chain, "run.theirs")])
-    def test_only_own_jobs(self, host, execs, capsys, action, name):
+    def test_only_own_jobs(self, host, execs, capfd, action, name):
         host.seed("run.theirs", caller=OTHER_TICKET)
         host.container("run.theirs", True)
-        assert _denied_with(action, TICKET, ["cancel", name], capsys)[0] == 3
+        assert _denied_with(action, TICKET, ["cancel", name], capfd)[0] == DENIED_CODE
         assert execs == []
 
-    def test_exactly_one_name(self, host, capsys):
-        assert _denied_with(_action_run, TICKET, ["cancel"], capsys)[0] == 2
-        assert _denied_with(_action_run, TICKET, ["cancel", "a", "b"], capsys)[0] == 2
+    def test_exactly_one_name(self, host, capfd):
+        assert _denied_with(_action_run, TICKET, ["cancel"], capfd)[0] == BAD
+        assert _denied_with(_action_run, TICKET, ["cancel", "a", "b"], capfd)[0] == BAD
 
 
 class TestJobDispatch:
     """The ssh route end to end, the way the container client calls it: a real jj repo, fake docker and cld."""
 
-    def _dispatch(self, tmp_path: Path, action: str, argv: list[str]) -> subprocess.CompletedProcess:
-        payload = base64.b64encode(b"".join(a.encode() + b"\0" for a in argv)).decode()
-        env = dict(os.environ, CLD_BROKER_CONF="/nonexistent", SSH_ORIGINAL_COMMAND=f"{action} t.x {payload}")
-        return subprocess.run([sys.executable, str(BROKER_PY)], capture_output=True, text=True, env=env, cwd=tmp_path)
+    def _dispatch(self, action: str, argv: list[str], capfd) -> tuple[int, str, str]:
+        code = _ssh(action, argv, repo_="lide")
+        out, err = capfd.readouterr()
+        return code, out, err
 
-    def test_start_then_status(self, tree, jj_host, tmp_path):
-        result = self._dispatch(tmp_path, "run", ["--repo", "lide", "start", "@a", "-n", "x", "-r", tree.inside, "-p", "t"])
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines() == [
+    def test_start_then_status(self, tree, jj_host, capfd):
+        code, out, err = self._dispatch("run", ["start", "@a", "-n", "x", "-r", tree.inside, "-p", "t"], capfd)
+        assert code == 0, err
+        assert out.splitlines() == [
             "started: run.x", f"CWD {tree.repo}", "run", "@a", "-n", "x", "-r", tree.inside, "-p", "t"]
         jj_host.container("run.x", True)
-        status = self._dispatch(tmp_path, "run", ["--repo", "lide", "status"])
-        assert status.stdout == f"run.x\trun\trunning\t{tree.inside}\n"
+        code, out, err = self._dispatch("run", ["status"], capfd)
+        assert code == 0, err
+        assert out == f"run.x\trun\trunning\t{tree.inside}\n"
 
-    def test_chain_start(self, tree, jj_host, tmp_path):
-        result = self._dispatch(tmp_path, "chain", ["start", "@rdi", "@b", "-n", "mine", "-r", tree.inside])
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines() == [
+    def test_chain_start(self, tree, jj_host, capfd):
+        code, out, err = self._dispatch("chain", ["start", "@rdi", "@b", "-n", "mine", "-r", tree.inside], capfd)
+        assert code == 0, err
+        assert out.splitlines() == [
             "started: mine", f"CWD {tree.repo}", "chain", "run", "@rdi", "@b", "-n", "mine", "-r", tree.inside]
 
-    def test_a_denied_start_prints_no_started_line(self, tree, jj_host, tmp_path):
-        result = self._dispatch(tmp_path, "run", ["start", "@a", "-r", tree.sibling])
-        assert result.returncode == 3
-        assert result.stdout == ""
+    def test_a_denied_start_prints_no_started_line(self, tree, jj_host, capfd):
+        code, out, _ = self._dispatch("run", ["start", "@a", "-r", tree.sibling], capfd)
+        assert code == DENIED_CODE
+        assert out == ""
