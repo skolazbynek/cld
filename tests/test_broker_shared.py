@@ -251,11 +251,12 @@ class TestMaskOutput:
         masker.add_literals(["abc", "abcdef"])
         assert masker.mask_text("abcdef and abc") == "<redacted:env> and <redacted:env>"
 
-    def test_literals_replace_before_fixed_patterns(self):
-        """A .env URL is replaced whole, so its host and database name never leak."""
+    def test_literals_and_fixed_patterns_both_apply(self):
+        """A .env URL is replaced whole, and a value equal to a keyword cannot disable a pattern."""
         masker = output.Masker()
-        masker.add_literals(["mysql://user:pw@db.example/appdb"])
+        masker.add_literals(["mysql://user:pw@db.example/appdb", "password"])
         assert masker.mask_text("see mysql://user:pw@db.example/appdb now") == "see <redacted:env> now"
+        assert masker.mask_text('{"password": "s3cr3t"}') == '{"password": "<redacted>"}'
 
 
 class TestCapOutput:

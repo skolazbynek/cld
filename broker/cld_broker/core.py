@@ -36,6 +36,14 @@ class _Done(Exception):
         self.code = code
 
 
+def _warn(message: str) -> None:
+    """Best effort stderr: a client that is gone must not mask the request's outcome."""
+    try:
+        print(message, file=sys.stderr)
+    except (BrokenPipeError, OSError):
+        pass
+
+
 def main() -> None:
     host.load_conf()
     sys.exit(handle(sys.argv[1:], os.environ, sys.stdin.buffer))
@@ -60,18 +68,20 @@ def handle(argv: list[str], env: Mapping[str, str], stdin: BinaryIO) -> int:
             code = done.code
             record["outcome"] = "ok" if code == 0 else "bad_request"
         except BadRequest as e:
-            print(f"cld-broker: bad request: {e}", file=sys.stderr)
+            _warn(f"cld-broker: bad request: {e}")
             code, record["outcome"], record["reason"] = EXIT_BAD_REQUEST, "bad_request", str(e)
         except Denied as e:
-            print(f"cld-broker: denied: {e}", file=sys.stderr)
+            _warn(f"cld-broker: denied: {e}")
             code, record["outcome"], record["reason"] = EXIT_DENIED, "denied", str(e)
         except HostError as e:
-            print(f"cld-broker: error: {e}", file=sys.stderr)
+            _warn(f"cld-broker: error: {e}")
             code, record["outcome"], record["reason"] = EXIT_BROKER_ERROR, "error", str(e)
+        except output.Disconnected as e:
+            code, record["outcome"] = e.code, "disconnected"
         except BrokenPipeError:
             code, record["outcome"] = EXIT_BROKER_ERROR, "disconnected"
         except Exception as e:  # noqa: BLE001 -- the top-level handler; the trace goes to the log only
-            print(f"cld-broker: internal error ({type(e).__name__}) -- see the request log", file=sys.stderr)
+            _warn(f"cld-broker: internal error ({type(e).__name__}) -- see the request log")
             code, record["outcome"], record["reason"] = EXIT_BROKER_ERROR, "error", str(e)
             record["traceback"] = traceback.format_exc()
         finally:
@@ -267,7 +277,7 @@ def _write_log(record: dict[str, object], masker: output.Masker) -> None:
         with os.fdopen(fd, "w") as file:
             file.write(json.dumps(line) + "\n")
     except OSError as e:
-        print(f"[cld-broker] cannot write the request log: {e.strerror}", file=sys.stderr)
+        _warn(f"[cld-broker] cannot write the request log: {e.strerror}")
 
 
 def _rotate_log(path: Path) -> None:

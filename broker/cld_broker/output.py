@@ -35,6 +35,14 @@ _LITERAL_MARK = "<redacted:env>"
 _MAX_PENDING = 1 << 20
 
 
+class Disconnected(Exception):
+    """SIGHUP or SIGTERM stopped the request; the log records the outcome `disconnected`."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def mask_line(line: str) -> str:
     for pattern, replacement in _MASKS:
         line = pattern.sub(replacement, line)
@@ -67,9 +75,25 @@ class Masker:
         return self._pattern
 
     def mask_text(self, text: str) -> str:
-        # Literals first: a .env URL has to be replaced whole, before a fixed pattern
-        # rewrites only its userinfo and leaves the host and database name visible.
-        return mask_line(self._literal_pattern().sub(_LITERAL_MARK, text))
+        # Spans are matched on the original text: replacing literals first hides a .env
+        # value equal to a keyword from the fixed patterns, while replacing patterns
+        # first rewrites only a .env URL's userinfo and leaves its host and database
+        # name visible. Overlaps keep the earlier span, the longer one at the same start.
+        spans = [(match.start(), match.end(), match.expand(replacement))
+                 for pattern, replacement in _MASKS for match in pattern.finditer(text)]
+        spans.extend((match.start(), match.end(), _LITERAL_MARK)
+                     for match in self._literal_pattern().finditer(text))
+        spans.sort(key=lambda span: (span[0], span[0] - span[1]))
+        parts: list[str] = []
+        cursor = 0
+        for start, end, replacement in spans:
+            if start < cursor:
+                continue
+            parts.append(text[cursor:start])
+            parts.append(replacement)
+            cursor = end
+        parts.append(text[cursor:])
+        return "".join(parts)
 
     def mask_bytes(self, data: bytes) -> bytes:
         return self.mask_text(data.decode(errors="surrogateescape")).encode(errors="surrogateescape")
@@ -189,23 +213,28 @@ def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out) -> None:
         stream.close()
 
 
-def _install_signals(proc: subprocess.Popen[bytes]) -> dict[int, object]:
+def _install_signals(proc: subprocess.Popen[bytes], timers: list[threading.Timer],
+                     received: list[int]) -> dict[int, object]:
     """Stop the child on SIGHUP/SIGTERM; only the main thread may install handlers.
 
     The handler only signals: it runs on the main thread, which is inside Popen.wait()
     holding the waitpid lock, so waiting here would deadlock. A daemon timer escalates
-    to SIGKILL if the child ignores SIGTERM, and the main wait then writes the request log."""
+    to SIGKILL if the child ignores SIGTERM, and the main wait then writes the request log.
+    A signal after the child is reaped stops the request too: `run_child` raises
+    `Disconnected` once the pumps have drained."""
     if threading.current_thread() is not threading.main_thread():
         return {}
     previous: dict[int, object] = {}
 
     def stopping(signum: int, frame: object) -> None:
+        received.append(signum)
         if proc.returncode is not None:
             return
         proc.terminate()
         timer = threading.Timer(10, proc.kill)
         timer.daemon = True
         timer.start()
+        timers.append(timer)
 
     for signal_number in (signal.SIGHUP, signal.SIGTERM):
         previous[signal_number] = signal.signal(signal_number, stopping)
@@ -216,7 +245,8 @@ def run_child(argv: list[str], *, cwd: str | None = None, env: dict[str, str] | 
     """Run *argv* as the broker, pumping its output through the (masked) broker streams.
 
     Stdin is /dev/null. Returns the child's code, 128 + N for a signal. A missing or
-    non-executable binary raises HostError."""
+    non-executable binary raises HostError. A SIGHUP/SIGTERM to the broker raises
+    `Disconnected` with 128 + N."""
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cwd, env=env)
@@ -225,14 +255,22 @@ def run_child(argv: list[str], *, cwd: str | None = None, env: dict[str, str] | 
     assert proc.stdout is not None and proc.stderr is not None
     pumps = [threading.Thread(target=_pump, args=(proc, proc.stdout, sys.stdout.buffer), daemon=True),
              threading.Thread(target=_pump, args=(proc, proc.stderr, sys.stderr.buffer), daemon=True)]
-    previous = _install_signals(proc)
+    timers: list[threading.Timer] = []
+    received: list[int] = []
+    previous = _install_signals(proc, timers, received)
     try:
         for pump in pumps:
             pump.start()
         code = proc.wait()
+        for timer in timers:
+            timer.cancel()  # the child is reaped; a late SIGKILL is not wanted
         for pump in pumps:
             pump.join()
     finally:
+        for timer in timers:
+            timer.cancel()
         for signal_number, handler in previous.items():
             signal.signal(signal_number, handler)  # type: ignore[arg-type]
+    if received:
+        raise Disconnected(128 + received[0])
     return 128 - code if code < 0 else code

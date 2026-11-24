@@ -159,7 +159,10 @@ def _write_authorized(authorized: Path, lines: list[str]) -> None:
 
 
 def _read_authorized(authorized: Path) -> list[str]:
-    return [line for line in authorized.read_text().splitlines() if line]
+    try:
+        return [line for line in authorized.read_text().splitlines() if line]
+    except UnicodeDecodeError as e:
+        raise BrokerKeyError(f"cannot read {authorized}: not UTF-8 ({e})") from e
 
 
 def register(cfg: Config, session: str) -> Path:
