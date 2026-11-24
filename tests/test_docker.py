@@ -1,5 +1,6 @@
 """Tests for pure helpers in cld.docker."""
 
+import getpass
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
+from cld import broker_keys
 from cld.cli import _reap_task_agent, app
 from cld.config import Config, _load_dotenv
 from cld.docker import (
@@ -60,6 +62,25 @@ from cld.vcs.jj import COMMONDIR_PLACEHOLDER, JJ_ID_FILES, check_git_dir, check_
 
 def _ps(names: str, rc: int = 0):
     return type("R", (), {"returncode": rc, "stdout": names, "stderr": ""})()
+
+
+def _make_broker_dir(tmp_path: Path) -> Path:
+    broker_dir = tmp_path / "broker"
+    broker_dir.mkdir()
+    (broker_dir / "broker_authorized_keys").write_text("")
+    return broker_dir
+
+
+@pytest.fixture
+def patched_broker_keys(monkeypatch):
+    """Keep stage_broker off ssh-keygen and docker ps."""
+    def generate_key(path: Path, comment: str) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("private\n")
+        return "ssh-ed25519 AAAA"
+
+    monkeypatch.setattr(broker_keys, "generate_key", generate_key)
+    monkeypatch.setattr(broker_keys, "container_names", lambda: set())
 
 
 class TestFindJjRoot:
@@ -649,7 +670,9 @@ class TestStageSshAgent:
         (tmp_path / ".ssh" / "known_hosts").write_text("h")
         args = stage_ssh_agent(Config(ssh_auth_sock=str(sock)))
         assert f"{sock}:/run/host-ssh-agent.sock" in args
-        assert any(a.endswith(":/tmp/host-config/.ssh/known_hosts:ro") for a in args)
+        assert any(
+            a.endswith("dst=/tmp/host-config/.ssh/known_hosts,readonly") for a in args
+        )
 
     def test_no_known_hosts_on_host(self, tmp_path, monkeypatch, sock):
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -702,34 +725,37 @@ class TestInMasterContainer:
 
 class TestStageBroker:
     def test_no_key_is_noop(self):
-        assert stage_broker(Config()) == []
+        assert stage_broker(Config(), "t.x") == []
 
-    def test_missing_key_returns_empty(self, tmp_path):
-        cfg = Config(broker_key=str(tmp_path / "nope"))
-        assert stage_broker(cfg) == []
+    def test_missing_dir_returns_empty(self, tmp_path):
+        cfg = Config(broker_dir=str(tmp_path / "nope"))
+        assert stage_broker(cfg, "t.x") == []
 
-    def test_key_only_wires_gateway_and_endpoint(self, tmp_path):
-        key = tmp_path / "broker_key"
-        key.write_text("k")
-        cfg = Config(broker_key=str(key), broker_endpoint="host.docker.internal:2222")
-        args = stage_broker(cfg)
+    def test_key_only_wires_gateway_and_endpoint(self, tmp_path, patched_broker_keys):
+        broker_dir = _make_broker_dir(tmp_path)
+        cfg = Config(broker_dir=str(broker_dir), broker_endpoint="host.docker.internal:2222")
+        args = stage_broker(cfg, "t.x")
+        key = (broker_dir / "sessions" / "t.x" / "key").resolve()
         assert args[:2] == ["--add-host", "host.docker.internal:host-gateway"]
         assert "-v" in args and f"{key}:/run/secrets/broker-key:ro" in args
-        assert "-e" in args and "CLD_BROKER_ENDPOINT=host.docker.internal:2222" in args
-        # No known_hosts mount when it isn't configured.
+        # No user@ in the configured endpoint: the operator's login user is added.
+        assert "-e" in args and (
+            f"CLD_BROKER_ENDPOINT={getpass.getuser()}@host.docker.internal:2222" in args
+        )
+        # No known_hosts mount when the broker dir has none.
         assert not any("broker-known-hosts" in a for a in args)
 
-    def test_known_hosts_mounted_when_present(self, tmp_path):
-        key = tmp_path / "broker_key"; key.write_text("k")
-        known = tmp_path / "known_hosts"; known.write_text("h")
-        cfg = Config(broker_key=str(key), broker_known_hosts=str(known))
-        args = stage_broker(cfg)
-        assert f"{known}:/run/secrets/broker-known-hosts:ro" in args
+    def test_known_hosts_mounted_when_present(self, tmp_path, patched_broker_keys):
+        broker_dir = _make_broker_dir(tmp_path)
+        known = broker_dir / "known_hosts"; known.write_text("h")
+        cfg = Config(broker_dir=str(broker_dir))
+        args = stage_broker(cfg, "t.x")
+        assert f"{known.resolve()}:/run/secrets/broker-known-hosts:ro" in args
 
-    def test_endpoint_override_passed_through(self, tmp_path):
-        key = tmp_path / "broker_key"; key.write_text("k")
-        cfg = Config(broker_key=str(key), broker_endpoint="me@1.2.3.4:2200")
-        args = stage_broker(cfg)
+    def test_endpoint_override_passed_through(self, tmp_path, patched_broker_keys):
+        broker_dir = _make_broker_dir(tmp_path)
+        cfg = Config(broker_dir=str(broker_dir), broker_endpoint="me@1.2.3.4:2200")
+        args = stage_broker(cfg, "t.x")
         assert "CLD_BROKER_ENDPOINT=me@1.2.3.4:2200" in args
 
 
@@ -846,6 +872,12 @@ class TestBuildContainerArgsTaskAgent:
     """Task-agent role wiring. No daemon needed -- build_container_args only
     inspects the filesystem and cfg."""
 
+    @pytest.fixture(autouse=True)
+    def _home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        (home / ".claude").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+
     def _args(self, tmp_path, **kwargs):
         spec = TaskAgentSpec(
             slug="add-oauth",
@@ -907,14 +939,13 @@ class TestBuildContainerArgsTaskAgent:
         args = self._args(tmp_path)
         assert any(a.endswith(f":{MAILBOX_MOUNT}:rw") for a in args)
 
-    def test_broker_key_wired(self, tmp_path):
+    def test_broker_key_wired(self, tmp_path, patched_broker_keys):
         """Task-agents get the broker too now -- gated by policy in their
         persona prompt (must ask master first), not by wiring."""
-        key = tmp_path / "broker_key"
-        key.write_text("k")
+        broker_dir = _make_broker_dir(tmp_path)
         args = build_container_args(
             tmp_path, "a.r.t",
-            Config(mailbox_root=str(tmp_path / "mb"), broker_key=str(key)),
+            Config(mailbox_root=str(tmp_path / "mb"), broker_dir=str(broker_dir)),
             task_agent=TaskAgentSpec(slug="t"),
         )
         assert any("broker-key" in a for a in args)
@@ -955,26 +986,36 @@ class TestBuildContainerArgsBrokerWiring:
     Access-time policy (master authorization) lives in its persona prompt, not
     in this wiring."""
 
-    def _cfg(self, tmp_path):
-        key = tmp_path / "broker_key"
-        key.write_text("k")
-        return Config(mailbox_root=str(tmp_path / "mb"), broker_key=str(key))
+    @pytest.fixture(autouse=True)
+    def _home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        (home / ".claude").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
 
-    def test_task_agent_role_gets_broker(self, tmp_path):
+    def _cfg(self, tmp_path, patched_broker_keys):
+        broker_dir = _make_broker_dir(tmp_path)
+        return Config(mailbox_root=str(tmp_path / "mb"), broker_dir=str(broker_dir))
+
+    def test_task_agent_role_gets_broker(self, tmp_path, patched_broker_keys):
         args = build_container_args(
-            tmp_path, "a.r.t", self._cfg(tmp_path), task_agent=TaskAgentSpec(slug="t"),
+            tmp_path, "a.r.t", self._cfg(tmp_path, patched_broker_keys),
+            task_agent=TaskAgentSpec(slug="t"),
         )
         assert any("broker-key" in a for a in args)
 
-    def test_run_role_gets_no_broker(self, tmp_path):
+    def test_run_role_gets_no_broker(self, tmp_path, patched_broker_keys):
         """`cld run` (no persistent role) never gets the broker -- it's a
         one-shot, unattended container."""
-        args = build_container_args(tmp_path, "run.x", self._cfg(tmp_path))
+        args = build_container_args(
+            tmp_path, "run.x", self._cfg(tmp_path, patched_broker_keys),
+        )
         assert not any("broker-key" in a for a in args)
 
-    def test_run_devcontainer_not_named(self, tmp_path):
+    def test_run_devcontainer_not_named(self, tmp_path, patched_broker_keys):
         """Only the persistent roles get a name; `cld run` stays anonymous."""
-        args = build_container_args(tmp_path, "run.x", self._cfg(tmp_path))
+        args = build_container_args(
+            tmp_path, "run.x", self._cfg(tmp_path, patched_broker_keys),
+        )
         assert "--name" not in args
 
 
@@ -1705,10 +1746,9 @@ class TestBuildTicketContainerArgs:
         args = build_ticket_container_args(manifest, cfg)
         assert any(a.endswith(f":{MAILBOX_MOUNT}:rw") for a in args)
 
-    def test_broker_key_wired(self, tmp_path, monkeypatch):
-        key = tmp_path / "broker_key"
-        key.write_text("k")
-        manifest, cfg = self._setup(tmp_path, monkeypatch, broker_key=str(key))
+    def test_broker_key_wired(self, tmp_path, monkeypatch, patched_broker_keys):
+        broker_dir = _make_broker_dir(tmp_path)
+        manifest, cfg = self._setup(tmp_path, monkeypatch, broker_dir=str(broker_dir))
         args = build_ticket_container_args(manifest, cfg)
         assert any("broker-key" in a for a in args)
 

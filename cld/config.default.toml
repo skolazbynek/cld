@@ -70,13 +70,14 @@ home_mounts_devcontainer = [
 # peer_absolute_limit = 10  # hop budget for a peer edge whose --peer spec omits one
 # root_ask_limit = 3        # asks allowed on a peer edge while one stays unanswered
 
-# The cld broker. Set broker_key to enable the `cld broker <action>` wrapper
+# The cld broker. Set broker_dir to enable the `cld broker <action>` wrapper
 # inside a container, which runs the repo's tests on the host via the standalone
-# `runtests` container, keeping secrets off the container. Requires host-side
-# setup (see broker/README.md). Off until broker_key is set.
-# broker_key = "~/.cld/broker/broker_key"
+# `runtests` container, keeping secrets off the container. Each launch generates
+# that session's own key in <broker_dir>/sessions and registers it in
+# <broker_dir>/broker_authorized_keys, so the broker proves the caller. Requires
+# host-side setup (see broker/README.md). Off until broker_dir is set.
+# broker_dir = "~/.cld/broker"
 # broker_endpoint = "host.docker.internal:2222"   # [user@]host:port
-# broker_known_hosts = "~/.cld/broker/known_hosts"
 
 # Host-side OpenTelemetry collector (see otel/README.md). Set otel_endpoint to
 # point agent/task-agent/ticket containers at it --

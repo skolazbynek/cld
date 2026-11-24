@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 import typer
 
+from cld import broker_keys
 from cld.agent_runtime import format_age
 from cld.config import Config
 from cld.docker import (
@@ -361,6 +362,7 @@ def _stop_and_remove(container: str) -> None:
     log.info("Stopping container: %s", container)
     subprocess.run(["docker", "stop", container], capture_output=True)
     subprocess.run(["docker", "rm", container], capture_output=True)
+    broker_keys.unregister(Config.from_env(), container)
 
 
 def stop_ticket(ticket: str) -> None:

@@ -12,6 +12,7 @@ from typing import Optional
 
 import typer
 
+from cld import broker_keys
 from cld.chain import ParallelGroup, apply_name_override, chain_state_dir, load_chain, print_chain_report, run_chain, validate_chain
 from cld.chain_state import ChainState, StateWriter, write_state, _utcnow_iso
 from cld.config import Config, _user_config_path
@@ -223,6 +224,7 @@ def _stop_and_remove_container(name: str) -> None:
     log.info("Stopping container: %s", name)
     subprocess.run(["docker", "stop", name], capture_output=True)
     subprocess.run(["docker", "rm", name], capture_output=True)
+    broker_keys.unregister(Config.from_env(), name)
 
 
 # --- Task-scoped agents (headless, many per repo, master-owned lifecycle) -----

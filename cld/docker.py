@@ -1,5 +1,6 @@
 """Container setup: arg building, image management, path translation."""
 
+import getpass
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
-from cld import names
+from cld import broker_keys, names
 from cld.config import Config, _load_toml
 from cld.manifest import TicketManifest, manifest_labels, read_manifest
 from cld.log import get_logger, log_subprocess, mask_secrets
@@ -770,9 +771,9 @@ def build_container_args(
     # broker/cld-broker.py). The broker key is mounted for the persistent role
     # (task-agent) by stage_broker below.
 
-    # Host test broker (persistent role): mount the restricted key +
+    # Host test broker (persistent role): mount this session's key +
     # known_hosts and make the broker reachable.
-    # No-op unless broker_key is set. Task-agents get this so they can run
+    # No-op unless broker_dir is set. Task-agents get this so they can run
     # `cld broker run-tests`, but their persona instructs them to only invoke
     # it with explicit per-run authorization from their master -- see
     # prompts/personas/task-agent.md.
@@ -780,7 +781,7 @@ def build_container_args(
     # Mailbox tree -- shared RW mount so every task-agent and ticket container
     # sees the same mailbox filesystem.
     if task_agent:
-        args += stage_broker(cfg)
+        args += stage_broker(cfg, session_name)
         args += stage_otel(cfg, session_name)
         args += stage_mailbox(cfg)
 
@@ -925,7 +926,7 @@ def build_ticket_container_args(manifest: TicketManifest, cfg: Config) -> list[s
 
     # The interactive user's own session, so it gets the full persistent-role
     # wiring: broker, otel, mailbox.
-    args += stage_broker(cfg)
+    args += stage_broker(cfg, session)
     args += stage_otel(cfg, session)
     args += stage_mailbox(cfg)
 
@@ -1437,44 +1438,48 @@ def stage_ticket_notes(home: str, host_home: str) -> list[str]:
     return ["-v", f"{host_home}/{TICKET_NOTES_DIR}:{CONTAINER_HOME}/{TICKET_NOTES_DIR}:rw"]
 
 
-def stage_broker(cfg: Config) -> list[str]:
+def stage_broker(cfg: Config, session: str) -> list[str]:
     """Return docker args wiring a container to the cld broker.
 
-    Mounts the restricted broker private key (and, if given, the pinned
-    known_hosts) RO, adds a host-gateway alias so the container can reach the
-    host-side sshd, and sets ``CLD_BROKER_ENDPOINT`` so the in-container client
-    (``cld broker <action>``) can reach it. No-op unless ``cfg.broker_key`` is set.
-    Called for task-agent and ticket containers
-    (see the call site in ``build_container_args``); the broker's sshd accepts
-    any well-formed session name and resolves its role from the ``org.cld.kind`` label
-    set at launch, not from the name -- see ``broker/cld-broker.py``. See
-    docs/design-cld-broker.md.
+    Registers this session's own key in the broker's authorized-keys file (the
+    line binds the session name, so sshd proves it) and mounts the key RO. The
+    pinned known_hosts rides along when ``<broker_dir>/known_hosts`` exists.
+    Sets ``CLD_BROKER_ENDPOINT`` with the operator's login user prefixed when
+    the configured endpoint has no ``user@``. No-op unless ``cfg.broker_dir``
+    is set; a broker directory the launcher must not use ends in an error and
+    no broker wiring, as a missing key did before.
+    Called for task-agent and ticket containers (see the call sites in
+    ``build_container_args`` and ``build_ticket_container_args``). See
+    docs/design-broker-core.md section 4.
     """
-    if not cfg.broker_key:
+    if not cfg.broker_dir:
         return []
-    key = Path(cfg.broker_key).expanduser()
-    if not key.is_file():
-        log.warning("broker_key set but not found: %s", key)
+    try:
+        key = broker_keys.register(cfg, session)
+    except broker_keys.BrokerKeyError as e:
+        log.error("broker not wired for %s: %s", session, e)
         return []
+
+    broker_dir = Path(cfg.broker_dir).expanduser()
     host_key = to_host_path(str(key.resolve()), cfg)
+    endpoint = cfg.broker_endpoint if "@" in cfg.broker_endpoint else (
+        f"{getpass.getuser()}@{cfg.broker_endpoint}"
+    )
     args = [
         "--add-host", "host.docker.internal:host-gateway",
         "-v", f"{host_key}:{_BROKER_KEY_MOUNT}:ro",
-        "-e", f"CLD_BROKER_ENDPOINT={cfg.broker_endpoint}",
+        "-e", f"CLD_BROKER_ENDPOINT={endpoint}",
     ]
-    if cfg.broker_known_hosts:
-        known = Path(cfg.broker_known_hosts).expanduser()
-        if known.is_file():
-            host_known = to_host_path(str(known.resolve()), cfg)
-            args += ["-v", f"{host_known}:{_BROKER_KNOWN_HOSTS_MOUNT}:ro"]
-        else:
-            log.warning("broker_known_hosts set but not found: %s", known)
+    known = broker_dir / "known_hosts"
+    if known.is_file():
+        host_known = to_host_path(str(known.resolve()), cfg)
+        args += ["-v", f"{host_known}:{_BROKER_KNOWN_HOSTS_MOUNT}:ro"]
     else:
         log.warning(
-            "broker_key set but broker_known_hosts is empty -- "
+            "broker_dir has no known_hosts -- "
             "cld broker run-tests's strict host-key check will fail without a pinned known_hosts"
         )
-    log.info("Host test broker wired: key -> %s, endpoint %s", _BROKER_KEY_MOUNT, cfg.broker_endpoint)
+    log.info("Host test broker wired: key -> %s, endpoint %s", _BROKER_KEY_MOUNT, endpoint)
     return args
 
 

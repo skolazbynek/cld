@@ -87,17 +87,16 @@ _TOML_KEYS = {
     "max_task_agents",
     "peer_absolute_limit",
     "root_ask_limit",
-    "broker_key",
+    "broker_dir",
     "broker_endpoint",
-    "broker_known_hosts",
     "otel_endpoint",
     # Not a Config field -- no Python code reads this. Recognized here only so
     # _load_toml() doesn't warn "unknown key" on repos that set it; the value
-    # is read directly out of .cld/config.toml by cld-broker.py's own parser
+    # is read directly out of .cld/config.toml by the broker's own parser
     # (PROJECT_SUBDIR for the cld broker / runtests container).
     "pyproject_dir",
     # Same story as pyproject_dir above, but for the `graphql` broker action's
-    # server lifecycle (cld-broker.py's resolve_graphql_config): the shell
+    # server lifecycle (the broker's resolve_graphql_config): the shell
     # command that starts the server, the port it binds inside its container,
     # and the HTTP path the readiness probe/queries hit.
     "graphql_command",
@@ -303,15 +302,16 @@ class Config:
     peer_absolute_limit: int = 10
     root_ask_limit: int = 5
 
-    # The cld broker: if broker_key is set, task-agent/ticket containers
-    # mount the restricted private key and get a `cld broker` wrapper that ships
-    # pytest args to a host-side SSH broker running the `runtests` container.
-    # Empty = off. Agents and task-agents are instructed (via their personas)
-    # to only invoke it with explicit per-run authorization from their master.
-    # See docs/design-cld-broker.md.
-    broker_key: str = ""
+    # The cld broker: if broker_dir is set, task-agent/ticket containers get a
+    # per-session key generated and registered in
+    # ``<broker_dir>/broker_authorized_keys``, then mounted so `cld broker
+    # <action>` can reach a host-side SSH broker running the `runtests`
+    # container. Empty = off. User-only: the launcher rewrites files there.
+    # Agents and task-agents are instructed (via their personas) to only invoke
+    # it with explicit per-run authorization from their master.
+    # See docs/design-broker-core.md.
+    broker_dir: str = ""
     broker_endpoint: str = "host.docker.internal:2222"
-    broker_known_hosts: str = ""
 
     # Host-side OpenTelemetry collector (see otel/): if set, agent/task-agent/
     # ticket containers point Claude Code's
@@ -372,8 +372,7 @@ class Config:
             max_task_agents=_env_int("CLD_MAX_TASK_AGENTS", int(layered.get("max_task_agents", 4))),
             peer_absolute_limit=_env_int("CLD_PEER_ABSOLUTE_LIMIT", int(layered.get("peer_absolute_limit", 10))),
             root_ask_limit=_env_int("CLD_ROOT_ASK_LIMIT", int(layered.get("root_ask_limit", 3))),
-            broker_key=_env_str("CLD_BROKER_KEY", layered.get("broker_key", "")),
+            broker_dir=_env_str("CLD_BROKER_DIR", layered.get("broker_dir", "")),
             broker_endpoint=_env_str("CLD_BROKER_ENDPOINT", layered.get("broker_endpoint", "host.docker.internal:2222")),
-            broker_known_hosts=_env_str("CLD_BROKER_KNOWN_HOSTS", layered.get("broker_known_hosts", "")),
             otel_endpoint=_env_str("CLD_OTEL_ENDPOINT", layered.get("otel_endpoint", "")),
         )
