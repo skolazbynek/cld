@@ -2,11 +2,13 @@
 # cld-brokerctl -- operate the cld host broker sshd. First-time setup is manual
 # (see ../broker-setup-home.md); day-to-day this is all you need:
 #
-#     cld-brokerctl start | restart | shutdown | status | logs [N] | graphql-sweep
-#     cld-brokerctl run [-C repo] [-r revset] [-s session] [-t target]... <action> [args...]
+#     cld-brokerctl install
+#     cld-brokerctl start | restart | shutdown | status | logs [N] | requests [N] | graphql-sweep
+#     cld-brokerctl run [-C repo] [-r revset] [-s session] [-h] <action> [args...]
 #
-# Everything lives under $CLD_BROKER_DIR (default ~/.cld/broker): the sshd config,
-# its PID file, and its log. No sshd flags to remember.
+# Everything lives under $CLD_BROKER_DIR (default ~/.cld/broker): the broker
+# script and package, the sshd config, its PID file, and its log. No sshd flags
+# to remember.
 set -euo pipefail
 
 BROKER="${CLD_BROKER_DIR:-$HOME/.cld/broker}"
@@ -23,10 +25,51 @@ running() {
     echo "$pid"
 }
 
+# Copy the entry script and the cld_broker package into $BROKER. The source is
+# the checkout this script lives in (readlink -f, so a symlinked brokerctl still
+# finds it). A copy, never a symlink: Python resolves a symlinked script to its
+# real directory, which would run the live checkout. No restart needed -- each
+# request is a new process.
+install() {
+    local src tmp
+    src=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+    [ -f "$src/cld-broker.py" ] || { echo "no cld-broker.py next to this script at $src" >&2; exit 1; }
+    [ -d "$src/cld_broker" ] || { echo "no cld_broker package next to this script at $src" >&2; exit 1; }
+    mkdir -p "$BROKER"
+    tmp=$(mktemp -d "$BROKER/.install.XXXXXX")
+    cp -R "$src/cld_broker" "$tmp/cld_broker"
+    cp "$src/cld-broker.py" "$tmp/cld-broker.py"
+    chmod +x "$tmp/cld-broker.py"
+    rm -rf "$BROKER/cld_broker"
+    mv "$tmp/cld_broker" "$BROKER/cld_broker"
+    mv -f "$tmp/cld-broker.py" "$BROKER/cld-broker.py"
+    rm -rf "$tmp"
+    echo "installed cld-broker.py and cld_broker/ into $BROKER"
+}
+
+# sshd must take CLD_BROKER_SESSION from the matched authorized_keys line, and
+# nothing operator-owned may set it instead: both ~/.ssh/environment and a
+# SetEnv line would override or forge the binding.
+check_binding() {
+    if ! awk 'tolower($1) == "permituserenvironment" { for (i = 2; i <= NF; i++) if ($i == "CLD_BROKER_SESSION") found = 1 } END { exit !found }' "$CONF"; then
+        echo "refusing to start: $CONF lacks 'PermitUserEnvironment CLD_BROKER_SESSION'" >&2
+        exit 1
+    fi
+    if [ -r "$HOME/.ssh/environment" ] && grep -q '^CLD_BROKER_SESSION=' "$HOME/.ssh/environment"; then
+        echo "refusing to start: $HOME/.ssh/environment sets CLD_BROKER_SESSION" >&2
+        exit 1
+    fi
+    if awk 'tolower($1) == "setenv" { for (i = 2; i <= NF; i++) if ($i ~ /^CLD_BROKER_SESSION=/) found = 1 } END { exit !found }' "$CONF"; then
+        echo "refusing to start: $CONF sets CLD_BROKER_SESSION with SetEnv" >&2
+        exit 1
+    fi
+}
+
 start() {
     local pid
     if pid=$(running); then echo "already running (pid $pid)"; return 0; fi
     [ -r "$CONF" ] || { echo "no broker config at $CONF -- run first-time setup" >&2; exit 1; }
+    check_binding
     rm -f "$PIDFILE" 2>/dev/null || true          # clear any stale pidfile
     # No -D: sshd daemonizes, detaching from this shell. -E logs to the file.
     if ! "$SSHD" -f "$CONF" -E "$LOG"; then
@@ -47,19 +90,18 @@ shutdown() {
 
 restart() { shutdown; sleep 0.3; start; }
 
-# Reaps any `graphql` broker-action server whose owning session container is
-# gone -- useful after a host reboot, without needing to start any session
-# first. Runs the broker's own sweep (cld-broker.py:sweep_gql_orphans), so the
-# jj store checks guarding its `workspace forget` are the broker's, not a copy.
-graphql-sweep() { run graphql-sweep; }
+# Reaps any graphql broker-action server whose owning session container is gone
+# -- useful after a host reboot, without needing to start any session first.
+# Runs the broker's own sweep, so the jj store checks guarding its `workspace
+# forget` are the broker's, not a copy.
+graphql-sweep() { run graphql sweep; }
 
 # Run one broker action from the host, for debugging -- no sshd, no container.
 # Runs the same ForceCommand with the sshd config's SetEnv lines and an
 # otherwise cleared environment, close to what sshd gives it (sshd's
 # compiled-in PATH varies by build; broker.conf's PATH wins either way). The
-# arguments select the broker's CLI route; see cld-broker.py:main_cli.
-# SetEnv values are split on whitespace, so quoted values with spaces are not
-# supported.
+# arguments select the broker's host route. SetEnv values are split on
+# whitespace, so quoted values with spaces are not supported.
 run() {
     local cmd
     local -a setenv
@@ -73,6 +115,9 @@ run() {
         /bin/sh -c "$cmd \"\$@\"" cld-broker "$@"
 }
 
+# One JSON line per request, written by the broker (design 3.8).
+requests() { tail -n "${1:-40}" "$BROKER/requests.log" 2>/dev/null || echo "no request log at $BROKER/requests.log"; }
+
 status() {
     local pid
     if pid=$(running); then
@@ -84,12 +129,14 @@ status() {
 }
 
 case "${1:-}" in
+    install)          install ;;
     start)            start ;;
     restart)          restart ;;
     shutdown|stop)    shutdown ;;
     status)           status ;;
     logs)             tail -n "${2:-40}" "$LOG" 2>/dev/null || echo "no log at $LOG" ;;
+    requests)         requests "${2:-40}" ;;
     graphql-sweep)    graphql-sweep ;;
     run)              shift; run "$@" ;;
-    *) echo "usage: cld-brokerctl {start|restart|shutdown|status|logs [N]|graphql-sweep|run [-h] <action> [args...]}" >&2; exit 2 ;;
+    *) echo "usage: cld-brokerctl {install|start|restart|shutdown|status|logs [N]|requests [N]|graphql-sweep|run [-h] <action> [args...]}" >&2; exit 2 ;;
 esac

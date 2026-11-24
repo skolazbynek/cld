@@ -1,6 +1,8 @@
-# Broker config -- read by cld-broker.py. Copy to /etc/cld/broker.conf
-# (or point CLD_BROKER_CONF at it). Only `[export] KEY=VALUE` lines count,
-# with shell quoting; nothing is expanded or executed, so write `$HOME` out.
+# Broker config -- read by the broker entry script (cld-broker.py). Copy to
+# ~/.cld/broker/broker.conf, where the sshd config's SetEnv CLD_BROKER_CONF
+# points (or point CLD_BROKER_CONF at it). Only `[export] KEY=VALUE` lines
+# count, with shell quoting; nothing is expanded or executed, so write `$HOME`
+# out.
 #
 # The broker serves ANY repo that has a running master: it resolves the target
 # repo from the calling master container's org.cld.repo-root label, and the
@@ -8,6 +10,12 @@
 # So there is nothing per-repo to configure here -- only broker-wide settings.
 
 RUNTESTS_IMAGE=runtests:latest
+
+# One JSON line per request, appended at the end of each request (identity,
+# action, args, exit, outcome). Defaults to ~/.cld/broker/requests.log; created
+# 0600, renamed to requests.log.1 once it passes 5 MiB. `cld-brokerctl
+# requests [N]` tails it.
+# REQUEST_LOG=/home/you/.cld/broker/requests.log
 
 # graphql action (docs/impl-graphql-broker-plan.md). GRAPHQL_IMAGE is the
 # server image (../graphqlserver/); GRAPHQL_BIND defaults to the docker
