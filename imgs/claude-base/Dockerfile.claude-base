@@ -14,8 +14,6 @@ RUN apt-get update && apt-get install -y \
     bubblewrap \
     socat \
     jq \
-    nodejs \
-    npm \
     ripgrep \
     fd-find \
     build-essential \
@@ -23,6 +21,15 @@ RUN apt-get update && apt-get install -y \
     unzip \
     golang-go \
     && rm -rf /var/lib/apt/lists/*
+
+# Node and npm from the official release, pinned and checksum-verified: Debian's
+# Node is 20.x and npm 12 needs Node 22+. Replaces the apt nodejs/npm packages.
+RUN curl -fsSL -o /tmp/node.tgz https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.gz && \
+    echo "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1  /tmp/node.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/node.tgz -C /usr/local --strip-components=1 --no-same-owner \
+        --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md && \
+    rm /tmp/node.tgz && \
+    npm install -g npm@12.2.3
 
 # Watchman: needed for jj's fsmonitor.backend=watchman + register-snapshot-trigger,
 # which drives autonomous snapshots inside the container-ephemeral workspace so
