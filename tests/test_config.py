@@ -1,5 +1,6 @@
 """Tests for Config TOML layering and resolution order."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ def _clear_env(monkeypatch):
         "CLD_AGENT_TIMEOUT", "CLD_POLL_INTERVAL", "CLD_DEBUG",
         "CLD_MAILBOX_ROOT", "CLD_AGENT_MAX_TURNS", "CLD_AGENT_KICKOFF_PERSONA",
         "CLD_MAX_TASK_AGENTS", "CLD_PEER_ABSOLUTE_LIMIT", "CLD_ROOT_ASK_LIMIT",
-        "CLD_BROKER_DIR",
+        "CLD_BROKER_DIR", "CLD_SSL_CERTS_PATH", "CLD_SSH_AUTH_SOCK",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -51,19 +52,34 @@ class TestTomlLayering:
         cfg = Config.from_env(user_config=tmp_path / "u", project_config=proj)
         assert cfg.base_image == "env-base"
 
-    def test_dotenv_overrides_toml(self, tmp_path):
+    def test_cwd_dotenv_is_not_loaded(self, tmp_path, monkeypatch):
+        """A repo .env never reaches the config or os.environ."""
+        monkeypatch.setenv("HOME", str(tmp_path / "real-home"))
+        monkeypatch.chdir(tmp_path)
+        _write(tmp_path / ".env", f"CLD_BASE_IMAGE=dotenv-base\nHOME={tmp_path / 'fake'}\n")
         proj = _write(tmp_path / ".cld/config.toml", 'base_image = "p"\n')
-        dotenv = _write(tmp_path / ".env", "CLD_BASE_IMAGE=dotenv-base\n")
-        cfg = Config.from_env(dotenv=dotenv, user_config=tmp_path / "u", project_config=proj)
-        assert cfg.base_image == "dotenv-base"
+        cfg = Config.from_env(user_config=tmp_path / "u", project_config=proj)
+        assert cfg.base_image == "p"
+        assert "CLD_BASE_IMAGE" not in os.environ
+        assert os.environ["HOME"] == str(tmp_path / "real-home")
 
-    def test_broker_dir_is_user_only(self, tmp_path):
-        """A repo's config.toml and .env must not pick the directory the launcher rewrites."""
-        user = _write(tmp_path / "user.toml", 'broker_dir = "/user/broker"\n')
-        proj = _write(tmp_path / ".cld/config.toml", 'broker_dir = "/repo/broker"\n')
-        dotenv = _write(tmp_path / ".env", "CLD_BROKER_DIR=/repo/dotenv-broker\n")
-        cfg = Config.from_env(dotenv=dotenv, user_config=user, project_config=proj)
-        assert cfg.broker_dir == "/user/broker"
+    @pytest.mark.parametrize(
+        "key,user_value,repo_value",
+        [
+            ("broker_dir", "/user/broker", "/repo/broker"),
+            ("mailbox_root", "/user/mailboxes", "/repo/mailboxes"),
+            ("ssl_certs_path", "/user/certs", "/repo/certs"),
+            ("ssh_auth_sock", "/user/ssh.sock", "/repo/ssh.sock"),
+        ],
+        ids=["broker-dir", "mailbox-root", "ssl-certs-path", "ssh-auth-sock"],
+    )
+    def test_user_only_key_ignored_in_repo_config(self, tmp_path, capsys, key, user_value, repo_value):
+        """A repo's config.toml must not pick a host path only the user may set."""
+        user = _write(tmp_path / "user.toml", f'{key} = "{user_value}"\n')
+        proj = _write(tmp_path / ".cld/config.toml", f'{key} = "{repo_value}"\n')
+        cfg = Config.from_env(user_config=user, project_config=proj)
+        assert getattr(cfg, key) == user_value
+        assert f"'{key}' in {proj} is ignored" in capsys.readouterr().err
 
     def test_missing_files_use_defaults(self, tmp_path):
         cfg = Config.from_env(user_config=tmp_path / "u", project_config=tmp_path / "p")
@@ -100,11 +116,12 @@ class TestMessengerConfig:
         assert cfg.agent_kickoff_persona == "agent"
 
     def test_toml_overrides(self, tmp_path):
+        user = _write(tmp_path / "user.toml", 'mailbox_root = "/custom/mailboxes"\n')
         proj = _write(
             tmp_path / ".cld/config.toml",
-            'mailbox_root = "/custom/mailboxes"\nagent_max_turns = 10\nagent_kickoff_persona = "custom-persona"\n',
+            'agent_max_turns = 10\nagent_kickoff_persona = "custom-persona"\n',
         )
-        cfg = Config.from_env(user_config=tmp_path / "u", project_config=proj)
+        cfg = Config.from_env(user_config=user, project_config=proj)
         assert cfg.mailbox_root == "/custom/mailboxes"
         assert cfg.agent_max_turns == 10
         assert cfg.agent_kickoff_persona == "custom-persona"

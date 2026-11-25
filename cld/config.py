@@ -107,12 +107,17 @@ _TOML_KEYS = {
 
 # Keys only the user config may set: a repo's .cld/config.toml can be an agent
 # commit, and these name host paths that get mounted into containers or that the
-# launcher rewrites (broker_dir holds private keys and authorized_keys).
-_USER_ONLY_KEYS = {"home_mounts_always", "home_mounts_devcontainer", "broker_dir"}
-
-# The same keys must not reach Config through a repo's .env either: _load_dotenv
-# exports it into CLD_*, which would otherwise win over the user config.
-_ENV_USER_ONLY_KEYS = frozenset({"CLD_BROKER_DIR"})
+# launcher rewrites (broker_dir holds private keys and authorized_keys,
+# mailbox_root holds the other sessions' mailboxes, ssl_certs_path and
+# ssh_auth_sock are mounted into containers).
+_USER_ONLY_KEYS = {
+    "home_mounts_always",
+    "home_mounts_devcontainer",
+    "broker_dir",
+    "mailbox_root",
+    "ssl_certs_path",
+    "ssh_auth_sock",
+}
 
 
 _DEFAULT_CONFIG_TEMPLATE = Path(__file__).parent / "config.default.toml"
@@ -193,28 +198,6 @@ def _load_toml(path: Path, user_layer: bool = False) -> dict:
         else:
             _log.warning("'repos' in %s must be a table of [repos.<name>] tables", path)
     return known
-
-
-def _load_dotenv(path: Path | None = None, exclude: frozenset[str] = frozenset()) -> None:
-    """Read a .env file and inject its variables into ``os.environ``.
-
-    ``exclude`` names the variables a repo's .env must not set: user-only keys
-    would otherwise override the user config through the ``CLD_*`` lookup.
-
-    Limitations: does not handle quoted values, ``export`` prefix, or escape
-    sequences. Values are split on the first ``=`` and stripped of surrounding
-    whitespace only.
-    """
-    dotenv = path or Path.cwd() / ".env"
-    if not dotenv.is_file():
-        return
-    for line in dotenv.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, _, value = line.partition("=")
-        if key and key.strip() not in exclude:
-            os.environ[key.strip()] = value.strip()
 
 
 def _resolve_ssh_auth_sock(layered: dict) -> str | None:
@@ -336,14 +319,14 @@ class Config:
     @classmethod
     def from_env(
         cls,
-        dotenv: Path | None = None,
         user_config: Path | None = None,
         project_config: Path | None = None,
     ) -> "Config":
-        """Build a ``Config`` layering: defaults < user TOML < project TOML < .env < CLD_* env."""
-        _load_dotenv(dotenv, exclude=_ENV_USER_ONLY_KEYS)
-        layered: dict = {}
+        """Build a ``Config`` layering: defaults < user TOML < project TOML < CLD_* env."""
+        # Resolve the user config path from the real home first: nothing below
+        # may change HOME and redirect the "user" layer to a repo-chosen file.
         up = user_config if user_config is not None else _user_config_path()
+        layered: dict = {}
         _ensure_user_config(up)
         if up.is_file():
             layered.update(_load_toml(up, user_layer=True))

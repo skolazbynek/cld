@@ -15,7 +15,7 @@ from typer.testing import CliRunner
 
 from cld import broker_keys
 from cld.cli import _reap_task_agent, app
-from cld.config import Config, _load_dotenv
+from cld.config import Config
 from cld.docker import (
     _INSPECT_FORMAT,
     _JJ_IDS,
@@ -105,32 +105,6 @@ class TestFindJjRoot:
     def test_exits_when_not_found(self, tmp_path):
         with pytest.raises(SystemExit):
             find_repo_root(tmp_path)
-
-
-class TestLoadDotenv:
-    def test_loads_key_value(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("FOO", raising=False)
-        env = tmp_path / ".env"
-        env.write_text("FOO=bar\n")
-        _load_dotenv(env)
-        assert os.environ["FOO"] == "bar"
-
-    def test_ignores_comments_and_blanks(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("BAZ", raising=False)
-        env = tmp_path / ".env"
-        env.write_text("# comment\n\n   \nBAZ=qux\n")
-        _load_dotenv(env)
-        assert os.environ["BAZ"] == "qux"
-
-    def test_strips_whitespace(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("K", raising=False)
-        env = tmp_path / ".env"
-        env.write_text("  K  =  v  \n")
-        _load_dotenv(env)
-        assert os.environ["K"] == "v"
-
-    def test_missing_file_is_noop(self, tmp_path):
-        _load_dotenv(tmp_path / "nonexistent")
 
 
 class TestToHostPath:
