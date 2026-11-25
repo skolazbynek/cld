@@ -1,3 +1,9 @@
+> **Superseded by `docs/design-broker-test-jobs.md`** (2026-11-25), except the identities hooks
+> (`identities.*`, sections 6.3-6.4), which stay with `docs/design-broker-identities.md`. The repo
+> settings now live in a `[broker]` table of the host-local `<repo>/.cld/config.toml`; there is no
+> `.cld-broker.toml`, no reviewed-revision read and no trust filter. The text below is kept for
+> history and is not maintained.
+
 # Repo-owned broker profile
 
 **Status:** design, not implemented. **Date:** 2026-10-21. **Ticket:** CLD-001 (gap 3).
