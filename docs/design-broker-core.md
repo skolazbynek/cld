@@ -672,9 +672,8 @@ works), `MANUAL_TESTS.md`.
 2. `test_user_only_key_ignored_in_repo_config` (replaces `test_broker_dir_is_user_only`,
    parametrized, `ids=["broker-dir", "mailbox-root"]`): user TOML sets the key to `/user/x`, repo
    TOML to `/repo/x`. Expect `/user/x` and the "is ignored" warning on stderr.
-3. `test_mailbox_root_holding_broker_dir_refused` (`tests/test_docker.py`):
-   `Config(mailbox_root=<tmp>/.cld, broker_dir=<tmp>/.cld/broker)`. Expect `stage_mailbox(cfg)`
-   to raise `SystemExit` with a message naming both paths.
+3. Dropped (user decision): a mailbox root that contains `broker_dir` can now come only from the
+   operator's own user config; cld does not guard against that misconfiguration.
 
 **Tasks.** None touches `broker/cld_broker/output.py`, `broker/cld_broker/core.py` or
 `cld/broker_keys.py`.
@@ -682,12 +681,8 @@ works), `MANUAL_TESTS.md`.
 | # | Task | Owns | Depends on | Exit criterion |
 |---|---|---|---|---|
 | 1 | **No `.env`, user-only `mailbox_root`** | `cld/config.py`, `tests/test_config.py` | this section | tests 1-2 and `tests/test_config.py` pass |
-| 2 | **Mailbox refusal** | `cld/docker.py` (`stage_mailbox` only), `tests/test_docker.py` | 1 (removed import) | test 3, `tests/test_docker.py` and the full suite pass |
-| 3 | **Docs** | `README.md`, `CLAUDE.md`, `cld/config.default.toml` | none | no config-order row names `.env` (`grep`) |
+| 2 | **Docs** | `README.md`, `CLAUDE.md`, `cld/config.default.toml` | none | no config-order row names `.env` (`grep`) |
 
-**Open decision.** `ssl_certs_path` and `ssh_auth_sock` are not user-only either. A repo can set
-`ssl_certs_path` to any host directory, mounted read-only at `/etc/ssl/certs`
-(`docker.py:1392-1402`), for example `~/.cld/broker`; and `ssh_auth_sock` to any host socket
-(`docker.py:1373-1380`), for example the docker socket. Same class as `mailbox_root`, found by
-reading, not by a run. Recommended: add both to `_USER_ONLY_KEYS` in task 1, plus their README
-rows in task 3.
+**Resolved.** `ssl_certs_path` and `ssh_auth_sock` are user-only too (user decision): a repo could
+point the first at any host directory mounted at `/etc/ssl/certs` (`docker.py:1392-1402`) and the
+second at any host socket (`docker.py:1373-1380`), for example the docker socket.

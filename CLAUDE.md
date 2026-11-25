@@ -15,7 +15,7 @@ Prefers jujutsu; falls back to git. Git tickets get the scratch commit (pinned b
 
 **Persistence:** Sessions survive restart via jj bookmarks (git: the session branch). Watchman snapshots autonomously (jj only; on git only commits persist). Git shutdown archives the branch tip under `refs/cld/ended/<id>/...`.
 
-**Config:** defaults → `~/.config/cld/config.toml` → repo `.cld/config.toml` → `.env` → `CLD_*` env vars. Key: `mailbox_root`, `agent_max_turns`, `max_task_agents`, `broker_*`.
+**Config:** defaults → `~/.config/cld/config.toml` → repo `.cld/config.toml` → `CLD_*` env vars. A repo `.env` is never loaded as config; the broker reads it only as test/GraphQL secrets. Key: `mailbox_root`, `agent_max_turns`, `max_task_agents`, `broker_*`.
 
 **Naming:** every spawned object has one dotted identifier (container, jj workspace, session bookmark, mailbox, broker caller id): ticket `t.<ticket>`, task-agent `a.<ticket>.<agent>` (`a._host.<agent>` without a ticket), run `run.<run>`, chain `chain.<chain>` (`-n` required), chain step `chain.<chain>.<step>`. Agent MR default `<agent id>.mr`. Built in `cld/names.py`. See `docs/design-bookmark-naming.md`.
 

@@ -399,12 +399,13 @@ Lowest → highest priority:
 1. Dataclass defaults
 2. User TOML — `~/.config/cld/config.toml`
 3. Project TOML — `<repo_root>/.cld/config.toml` (walked up from cwd)
-4. `.env` in cwd
-5. `CLD_*` env vars
+4. `CLD_*` env vars
+
+cld never reads a repo's `.env` into its own environment. The broker still reads it on the host, as the repo's test and GraphQL secrets (`broker/README.md`). Keep it.
 
 ### TOML schema
 
-Flat snake_case keys mirroring `Config` field names, valid in both `~/.config/cld/config.toml` (user-wide) and `<repo_root>/.cld/config.toml` (per-repo), except `home_mounts_always` and `home_mounts_devcontainer`, which only the user config may set. Unknown keys are warned about on stderr and ignored. Array-typed keys take a TOML array of strings. `host_project_dir` / `host_home` are container-internal and not exposed via TOML. The one table-typed key is the ticket repo registry, `[repos.<name>]` in the *user* config (see [Repo registry](#repo-registry)): per entry `path`, `default_rev`, `bootstrap`.
+Flat snake_case keys mirroring `Config` field names, valid in both `~/.config/cld/config.toml` (user-wide) and `<repo_root>/.cld/config.toml` (per-repo), except the user-only keys: `home_mounts_always`, `home_mounts_devcontainer`, `broker_dir`, `mailbox_root`, `ssl_certs_path` and `ssh_auth_sock`, which only the user config may set (a repo's value is ignored with a warning). Unknown keys are warned about on stderr and ignored. Array-typed keys take a TOML array of strings. `host_project_dir` / `host_home` are container-internal and not exposed via TOML. The one table-typed key is the ticket repo registry, `[repos.<name>]` in the *user* config (see [Repo registry](#repo-registry)): per entry `path`, `default_rev`, `bootstrap`.
 
 ```toml
 base_image = "claude-base:latest"
@@ -423,7 +424,7 @@ Full set of keys:
 | `devcontainer_image` | string | `"claude-devcontainer:latest"` | Devcontainer image (`cld task-agent`, ticket containers) |
 | `run_image` | string | `"claude-run:latest"` | One-shot run image (`cld run`) |
 | `pyproject_dir` | string | `"."` | Directory (relative to repo root) holding `pyproject.toml` and `.env`. Not a `Config` field -- read directly out of `.cld/config.toml` by the broker on the host, for its `PROJECT_SUBDIR` and secrets path (see "Host-side test running" in `CLAUDE.md`) |
-| `ssl_certs_path` | string | `""` | Opt-in override: host path (dir or PEM file) that **replaces** the baked CA bundle. Empty = use the baked bundle |
+| `ssl_certs_path` | string | `""` | Opt-in override: host path (dir or PEM file) that **replaces** the baked CA bundle. Empty = use the baked bundle. User config only (a repo's `.cld/config.toml` value is ignored with a warning) |
 | `home_mounts_always` | array of strings | `[".claude.json", ".config/anthropic", ".config/claude", ".config/jj"]` | RO `$HOME` paths staged into every container. User config only (a repo's `.cld/config.toml` value is ignored with a warning). A path must be relative, with no `..`, no symlink in it and no overlap with a repo; others are skipped with a warning |
 | `home_mounts_devcontainer` | array of strings | `[".gitconfig", ".bashrc", ".config/nvim", ".local/state/nvim", ".cache/nvim"]` | Additional RO `$HOME` paths staged only for interactive devcontainer sessions. Same rules as `home_mounts_always` |
 | `repos.<name>` | TOML table | none | Ticket repo registry entry (`path`, `default_rev`, `bootstrap`); user config only, managed by `cld repos add/rm` |
@@ -432,11 +433,11 @@ Full set of keys:
 | `poll_interval` | int (seconds) | `30` | Chain orchestrator's docker-ps poll interval |
 | `chain_max_parallel` | int | `4` | Max agents launched concurrently in a chain's parallel group |
 | `chain_default_model` | string | `""` | Model override for chain agents; empty = each step's own default |
-| `ssh_auth_sock` | string | unset (auto-detect) | SSH agent forwarding into every devcontainer-image launch (`task-agent`, tickets). Unset = auto-detect host `$SSH_AUTH_SOCK`; `""` = explicitly disable; a path = use that socket. The host `~/.ssh/known_hosts` is copied in with it. Launches the broker makes on a container's behalf need `SSH_AUTH_SOCK` in `broker.conf` -- see `broker/README.md` |
-| `mailbox_root` | string | `"~/.cld/mailboxes"` | Host root of the inter-container mailbox tree (bind-mounted RW into every task-agent and ticket container) |
+| `ssh_auth_sock` | string | unset (auto-detect) | SSH agent forwarding into every devcontainer-image launch (`task-agent`, tickets). Unset = auto-detect host `$SSH_AUTH_SOCK`; `""` = explicitly disable; a path = use that socket. The host `~/.ssh/known_hosts` is copied in with it. Launches the broker makes on a container's behalf need `SSH_AUTH_SOCK` in `broker.conf` -- see `broker/README.md`. User config only (a repo's `.cld/config.toml` value is ignored with a warning) |
+| `mailbox_root` | string | `"~/.cld/mailboxes"` | Host root of the inter-container mailbox tree (bind-mounted RW into every task-agent and ticket container). User config only (a repo's `.cld/config.toml` value is ignored with a warning) |
 | `agent_max_turns` | int | `120` | Per-message turn cap passed to the agent supervisor's `claude -p --max-turns` |
 | `agent_kickoff_persona` | string | `"agent"` | Kickoff persona for the supervisor's non-task mode. Vestigial: the standing `cld agent` role that used it is gone, and every live launch is a task-agent, which composes its kickoff from the task brief instead |
-| `broker_dir` | string | `""` | Host directory with `broker_authorized_keys` and `known_hosts`. Setting it enables `cld broker <action>` and per-session key registration in containers |
+| `broker_dir` | string | `""` | Host directory with `broker_authorized_keys` and `known_hosts`. Setting it enables `cld broker <action>` and per-session key registration in containers. User config only (a repo's `.cld/config.toml` value is ignored with a warning) |
 | `broker_endpoint` | string | `"host.docker.internal:2222"` | Broker SSH endpoint, `[user@]host:port`; the launcher prefixes the operator's login user when absent |
 | `log_level` | string | `"INFO"` | Root level for the `cld` logger hierarchy: `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `log_color` | string | `"auto"` | ANSI color in log output: `auto` (TTY-detect) / `always` / `never` |

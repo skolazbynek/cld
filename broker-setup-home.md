@@ -112,10 +112,16 @@ needed -- see the host check in `MANUAL_TESTS.md`, "Broker core".
 
 ## 6. Wire the container
 
-In your project `.cld/config.toml` (or `~/.config/cld/config.toml`):
+In `~/.config/cld/config.toml` (user config only: a repo's `.cld/config.toml`
+value of `broker_dir` is ignored with a warning):
 
 ```toml
 broker_dir = "~/.cld/broker"
+```
+
+`broker_endpoint` may go in the user config or the project `.cld/config.toml`:
+
+```toml
 broker_endpoint = "host.docker.internal:2222"
 ```
 

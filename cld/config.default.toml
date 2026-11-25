@@ -6,7 +6,8 @@ run_image = "claude-run:latest"
 # trust store and consumed via SSL_CERT_FILE / REQUESTS_CA_BUNDLE /
 # NODE_EXTRA_CA_CERTS. Set ssl_certs_path only as an opt-in escape hatch to
 # *replace* the baked bundle with a host-supplied dir or PEM file. There is
-# no auto-detect / auto-mount anymore.
+# no auto-detect / auto-mount anymore. User config only: a repo's
+# .cld/config.toml value is ignored.
 # ssl_certs_path = "/etc/ssl/certs"
 
 # Agent-wait tunables (used by chain orchestrator)
@@ -54,9 +55,11 @@ home_mounts_devcontainer = [
 # SSH agent forwarding into devcontainer sessions.
 # Omit this key to auto-detect from the host's $SSH_AUTH_SOCK.
 # Set to "" to disable forwarding. Set to an explicit socket path to override.
+# User config only: a repo's .cld/config.toml value is ignored.
 # ssh_auth_sock = ""
 
 # Inter-container agent messaging (mailboxes + the headless agent supervisor)
+# mailbox_root is user config only: a repo's .cld/config.toml value is ignored.
 # mailbox_root = "~/.cld/mailboxes"  # host root for the mailbox tree
 # agent_max_turns = 120              # per-message turn cap for the agent supervisor
 #                                    # (an implementation task spends turns fast; 30 was
@@ -76,6 +79,7 @@ home_mounts_devcontainer = [
 # that session's own key in <broker_dir>/sessions and registers it in
 # <broker_dir>/broker_authorized_keys, so the broker proves the caller. Requires
 # host-side setup (see broker/README.md). Off until broker_dir is set.
+# broker_dir is user config only: a repo's .cld/config.toml value is ignored.
 # broker_dir = "~/.cld/broker"
 # broker_endpoint = "host.docker.internal:2222"   # [user@]host:port
 
