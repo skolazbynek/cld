@@ -212,15 +212,19 @@ def unregister(cfg: Config, session: str) -> None:
         return
     broker_dir = Path(cfg.broker_dir).expanduser()
     authorized = broker_dir / AUTHORIZED_KEYS
-    if authorized.is_file():
-        with open(f"{authorized}.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                lines = _read_authorized(authorized)
-            except BrokerKeyError as e:
-                log.warning("cannot drop the broker key line for %s: %s", session, e)
-            else:
-                kept = [line for line in lines if _managed_session(line) != session]
-                if kept != lines:
-                    _write_authorized(authorized, kept)
-    shutil.rmtree(broker_dir / "sessions" / session, ignore_errors=True)
+    try:
+        if authorized.is_file():
+            with open(f"{authorized}.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    lines = _read_authorized(authorized)
+                except BrokerKeyError as e:
+                    log.warning("cannot drop the broker key line for %s: %s", session, e)
+                else:
+                    kept = [line for line in lines if _managed_session(line) != session]
+                    if kept != lines:
+                        _write_authorized(authorized, kept)
+    except OSError as e:
+        log.warning("cannot drop the broker key line for %s: %s", session, e)
+    finally:
+        shutil.rmtree(broker_dir / "sessions" / session, ignore_errors=True)

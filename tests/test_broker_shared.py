@@ -256,14 +256,19 @@ class TestMaskOutput:
         masker = output.Masker()
         masker.add_literals(["mysql://user:pw@db.example/appdb", "password"])
         assert masker.mask_text("see mysql://user:pw@db.example/appdb now") == "see <redacted:env> now"
-        assert masker.mask_text('{"password": "s3cr3t"}') == '{"password": "<redacted>"}'
+        assert masker.mask_text('{"password": "s3cr3t"}') == '{<redacted:env>}'
+
+        overlap = output.Masker()
+        overlap.add_literals(["Tok3nValueX", "abcdefgh", "efgh1234"])
+        assert overlap.mask_text("Tok3nValueX+https://u@h") == "<redacted:env>h"
+        assert overlap.mask_text("abcdefgh1234") == "<redacted:env>"
 
     def test_overlapping_literal_and_pattern_do_not_leak_the_tail(self):
-        """A literal that starts inside a pattern and ends past it is masked to its own end."""
+        """A literal that overlaps a pattern masks the whole merged range with the literal marker."""
         masker = output.Masker()
         masker.add_literals(["Abc,12345678", "correct horse"])
-        assert masker.mask_text("DB_PASSWORD=Abc,12345678") == "DB_PASSWORD=<redacted>"
-        assert masker.mask_text("PASSWORD=correct horse") == "PASSWORD=<redacted>"
+        assert masker.mask_text("DB_PASSWORD=Abc,12345678") == "DB_<redacted:env>"
+        assert masker.mask_text("PASSWORD=correct horse") == "<redacted:env>"
 
 
 class TestCapOutput:

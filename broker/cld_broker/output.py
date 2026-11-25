@@ -6,6 +6,7 @@ or 1 MiB (then masked as a chunk; a value split across that boundary can leak, a
 
 from __future__ import annotations
 
+import errno
 import io
 import re
 import signal
@@ -70,7 +71,9 @@ class Masker:
     def _literal_pattern(self) -> re.Pattern[str]:
         if self._pattern is None:
             ordered = sorted(self._literals, key=len, reverse=True)
-            self._pattern = (re.compile("|".join(re.escape(literal) for literal in ordered))
+            # A lookahead finds a literal at every start position, so two literals that
+            # overlap are both seen. Longest first picks the longest match at one start.
+            self._pattern = (re.compile(f"(?=({'|'.join(re.escape(literal) for literal in ordered)}))")
                              if ordered else re.compile(r"(?!)"))
         return self._pattern
 
@@ -78,26 +81,28 @@ class Masker:
         # Spans are matched on the original text: replacing literals first hides a .env
         # value equal to a keyword from the fixed patterns, while replacing patterns
         # first rewrites only a .env URL's userinfo and leaves its host and database
-        # name visible. Overlapping spans merge into one that ends at the furthest end;
-        # the merged span keeps the replacement of its first (leftmost, longest at the
-        # same start) span, so a pattern's label wins over a literal's.
-        spans = [(match.start(), match.end(), match.expand(replacement))
+        # name visible. The leftmost span wins, and the longest one at the same start.
+        # Overlapping spans merge into one ending at the furthest end; a merged range
+        # that contains any literal gets the literal marker, so no echoed group and no
+        # tail of a secret survives.
+        spans = [(match.start(), match.end(), match.expand(replacement), False)
                  for pattern, replacement in _MASKS for match in pattern.finditer(text)]
-        spans.extend((match.start(), match.end(), _LITERAL_MARK)
+        spans.extend((match.start(1), match.end(1), _LITERAL_MARK, True)
                      for match in self._literal_pattern().finditer(text))
         spans.sort(key=lambda span: (span[0], span[0] - span[1]))
-        merged: list[tuple[int, int, str]] = []
-        for start, end, replacement in spans:
+        merged: list[tuple[int, int, str, bool]] = []
+        for start, end, replacement, is_literal in spans:
             if merged and start < merged[-1][1]:
-                first_start, first_end, first_replacement = merged[-1]
-                merged[-1] = (first_start, max(first_end, end), first_replacement)
+                first_start, first_end, first_replacement, first_is_literal = merged[-1]
+                merged[-1] = (first_start, max(first_end, end), first_replacement,
+                              first_is_literal or is_literal)
             else:
-                merged.append((start, end, replacement))
+                merged.append((start, end, replacement, is_literal))
         parts: list[str] = []
         cursor = 0
-        for start, end, replacement in merged:
+        for start, end, replacement, is_literal in merged:
             parts.append(text[cursor:start])
-            parts.append(replacement)
+            parts.append(_LITERAL_MARK if is_literal else replacement)
             cursor = end
         parts.append(text[cursor:])
         return "".join(parts)
@@ -213,8 +218,9 @@ def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out, received: list[
             try:
                 out.write(line)
                 out.flush()
-            except (BrokenPipeError, OSError):
-                received.append(signal.SIGPIPE)  # the client is gone, like a SIGHUP
+            except OSError as e:
+                if isinstance(e, BrokenPipeError) or e.errno == errno.EPIPE:
+                    received.append(signal.SIGPIPE)  # the client is gone, like a SIGHUP
                 _stop_child(proc)
                 return
     finally:

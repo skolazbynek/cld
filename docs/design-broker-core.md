@@ -273,9 +273,10 @@ class Request:
   first by one alternation, with `<redacted:env>`.
 - Matching is done on the original text, so a literal equal to a keyword cannot disable a
   pattern and a literal URL is hidden whole, not just its userinfo. All ranges from the four
-  patterns and the literals are collected, then overlapping ranges are merged into one ending at
-  the furthest end, so no tail of a secret survives. A merged range keeps the replacement marker
-  of its first (leftmost, longest at the same start) range.
+  patterns and the literals are collected. The leftmost span wins, and the longest one at the
+  same start. Overlapping ranges merge into one ending at the furthest end; a merged range that
+  contains any literal gets the literal marker, so no echoed group can print a secret and no
+  tail of a secret survives.
 - This covers run-tests output, all graphql paths, task-agent and job output, and the broker's
   own error messages.
 
@@ -663,7 +664,8 @@ config. No documented feature puts `CLD_*` keys in `.env` for cld: the `CLD_GRAP
 the staged copy, and stay. Only the config order documents `.env`.
 
 **Docs.** `README.md:395-403`: drop step 4; one line says a repo `.env` is only the broker's
-secrets file. `README.md:407`: user-only keys are `home_mounts_*`, `broker_dir`, `mailbox_root`.
+secrets file. `README.md:408`: user-only keys are `home_mounts_always`,
+`home_mounts_devcontainer`, `broker_dir`, `mailbox_root`, `ssl_certs_path` and `ssh_auth_sock`.
 `README.md:436`: `mailbox_root` row says "user config only". `CLAUDE.md:18`: order without
 `.env`. `cld/config.default.toml:60`: "user config only". `cld/config.py:113-115`, `:343`
 comments: task 1. Not changed: `docs/design-agent-messaging.md:498` (`CLD_MAILBOX_ROOT` still
