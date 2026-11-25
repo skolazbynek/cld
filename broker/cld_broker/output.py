@@ -36,7 +36,7 @@ _MAX_PENDING = 1 << 20
 
 
 class Disconnected(Exception):
-    """SIGHUP or SIGTERM stopped the request; the log records the outcome `disconnected`."""
+    """SIGHUP, SIGTERM or a broken pipe stopped the request; the log records `disconnected`."""
 
     def __init__(self, code: int) -> None:
         super().__init__(code)
@@ -78,17 +78,24 @@ class Masker:
         # Spans are matched on the original text: replacing literals first hides a .env
         # value equal to a keyword from the fixed patterns, while replacing patterns
         # first rewrites only a .env URL's userinfo and leaves its host and database
-        # name visible. Overlaps keep the earlier span, the longer one at the same start.
+        # name visible. Overlapping spans merge into one that ends at the furthest end;
+        # the merged span keeps the replacement of its first (leftmost, longest at the
+        # same start) span, so a pattern's label wins over a literal's.
         spans = [(match.start(), match.end(), match.expand(replacement))
                  for pattern, replacement in _MASKS for match in pattern.finditer(text)]
         spans.extend((match.start(), match.end(), _LITERAL_MARK)
                      for match in self._literal_pattern().finditer(text))
         spans.sort(key=lambda span: (span[0], span[0] - span[1]))
+        merged: list[tuple[int, int, str]] = []
+        for start, end, replacement in spans:
+            if merged and start < merged[-1][1]:
+                first_start, first_end, first_replacement = merged[-1]
+                merged[-1] = (first_start, max(first_end, end), first_replacement)
+            else:
+                merged.append((start, end, replacement))
         parts: list[str] = []
         cursor = 0
-        for start, end, replacement in spans:
-            if start < cursor:
-                continue
+        for start, end, replacement in merged:
             parts.append(text[cursor:start])
             parts.append(replacement)
             cursor = end
@@ -200,13 +207,14 @@ def _stop_child(proc: subprocess.Popen[bytes]) -> None:
         proc.wait()
 
 
-def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out) -> None:
+def _pump(proc: subprocess.Popen[bytes], stream: IO[bytes], out, received: list[int]) -> None:
     try:
         while line := stream.readline():
             try:
                 out.write(line)
                 out.flush()
             except (BrokenPipeError, OSError):
+                received.append(signal.SIGPIPE)  # the client is gone, like a SIGHUP
                 _stop_child(proc)
                 return
     finally:
@@ -245,18 +253,21 @@ def run_child(argv: list[str], *, cwd: str | None = None, env: dict[str, str] | 
     """Run *argv* as the broker, pumping its output through the (masked) broker streams.
 
     Stdin is /dev/null. Returns the child's code, 128 + N for a signal. A missing or
-    non-executable binary raises HostError. A SIGHUP/SIGTERM to the broker raises
-    `Disconnected` with 128 + N."""
+    non-executable binary raises HostError. A SIGHUP/SIGTERM to the broker, or a broken
+    pipe on the broker's own output, raises `Disconnected` with 128 + N (SIGPIPE for the
+    pipe)."""
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cwd, env=env)
     except OSError as e:
         raise HostError(f"{argv[0]}: {e.strerror}") from e
     assert proc.stdout is not None and proc.stderr is not None
-    pumps = [threading.Thread(target=_pump, args=(proc, proc.stdout, sys.stdout.buffer), daemon=True),
-             threading.Thread(target=_pump, args=(proc, proc.stderr, sys.stderr.buffer), daemon=True)]
     timers: list[threading.Timer] = []
     received: list[int] = []
+    pumps = [threading.Thread(target=_pump, args=(proc, proc.stdout, sys.stdout.buffer, received),
+                              daemon=True),
+             threading.Thread(target=_pump, args=(proc, proc.stderr, sys.stderr.buffer, received),
+                              daemon=True)]
     previous = _install_signals(proc, timers, received)
     try:
         for pump in pumps:

@@ -258,6 +258,13 @@ class TestMaskOutput:
         assert masker.mask_text("see mysql://user:pw@db.example/appdb now") == "see <redacted:env> now"
         assert masker.mask_text('{"password": "s3cr3t"}') == '{"password": "<redacted>"}'
 
+    def test_overlapping_literal_and_pattern_do_not_leak_the_tail(self):
+        """A literal that starts inside a pattern and ends past it is masked to its own end."""
+        masker = output.Masker()
+        masker.add_literals(["Abc,12345678", "correct horse"])
+        assert masker.mask_text("DB_PASSWORD=Abc,12345678") == "DB_PASSWORD=<redacted>"
+        assert masker.mask_text("PASSWORD=correct horse") == "PASSWORD=<redacted>"
+
 
 class TestCapOutput:
     @pytest.mark.parametrize(

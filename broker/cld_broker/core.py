@@ -130,7 +130,7 @@ def _dispatch(argv: list[str], env: Mapping[str, str], stdin: BinaryIO,
                       secrets=secrets, args=args, options=options, flags=flags, masker=masker)
     code = op.run(request)
     if EXIT_BAD_REQUEST <= code <= EXIT_RESERVED_CHILD:
-        print(f"cld-broker: the child exited with reserved code {code}", file=sys.stderr)
+        _warn(f"cld-broker: the child exited with reserved code {code}")
         return EXIT_RESERVED_CHILD
     return code
 

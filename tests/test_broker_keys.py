@@ -99,3 +99,15 @@ def test_sweep_and_removal(cfg, broker_dir, fake_generate_key, monkeypatch):
 
     assert _managed_names(authorized.read_text().splitlines()) == {"cld-broker:t.young"}
     assert not (sessions / "t.new").exists()
+
+
+def test_unregister_survives_a_broken_keys_file(cfg, broker_dir, caplog):
+    """A keys file that is not UTF-8 must not block the session folder removal."""
+    session_dir = broker_dir / "sessions" / "t.x"
+    session_dir.mkdir(parents=True)
+    (broker_dir / "broker_authorized_keys").write_bytes(b"\xff not utf-8\n")
+
+    broker_keys.unregister(cfg, "t.x")
+
+    assert not session_dir.exists()
+    assert "not UTF-8" in caplog.text

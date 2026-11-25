@@ -235,8 +235,11 @@ class Request:
 - `cwd` replaces `os.chdir` (`1187`, `1561`, `1601`); `env` replaces the `os.environ` edit of
   `stage_agent_socket` (`1085`).
 - Disconnect: on `SIGHUP`, `SIGTERM` or a broken pipe on the broker's own output, `run_child`
-  sends `SIGTERM` to the child, waits 10 s, then `SIGKILL`. `docker run` forwards `SIGTERM` to the
-  runner; the detached chain runner has its own session (`cld/cli.py:987-999`) and survives.
+  sends `SIGTERM` to the child, waits 10 s, then `SIGKILL`. A signal is recorded by its handler,
+  a broken pipe by the pump that saw it (`SIGPIPE`); either way the pumps drain and `run_child`
+  raises `Disconnected` with `128 + N` (141 for a broken pipe). The request log records the
+  outcome `disconnected`. `docker run` forwards `SIGTERM` to the runner; the detached chain
+  runner has its own session (`cld/cli.py:987-999`) and survives.
 - Captured lookups keep `host.capture` / `host.out`; their output never reaches the client.
   `_out_strict` becomes `host.out_strict`, which raises `HostError` instead of `sys.exit`.
 - `_die(msg, 2)` becomes `raise BadRequest(msg)`, `_die(msg, 3)` becomes `raise Denied(msg)`.
@@ -268,6 +271,11 @@ class Request:
 - Literals: every `.env` value of 8+ characters (3.3 step 10) and whatever an op adds
   (`req.masker.add_literals`, e.g. the graphql alias auth and cookie values). Replaced longest
   first by one alternation, with `<redacted:env>`.
+- Matching is done on the original text, so a literal equal to a keyword cannot disable a
+  pattern and a literal URL is hidden whole, not just its userinfo. All ranges from the four
+  patterns and the literals are collected, then overlapping ranges are merged into one ending at
+  the furthest end, so no tail of a secret survives. A merged range keeps the replacement marker
+  of its first (leftmost, longest at the same start) range.
 - This covers run-tests output, all graphql paths, task-agent and job output, and the broker's
   own error messages.
 
@@ -630,11 +638,10 @@ with the other sessions' keys in `~/.cld/broker/sessions/`.
    go. Order: defaults < user TOML < repo `.cld/config.toml` < `CLD_*` from the real environment.
 2. `mailbox_root` joins `_USER_ONLY_KEYS`; a repo value is ignored with the existing warning.
    `CLD_MAILBOX_ROOT` from the real environment still works, as `CLD_BROKER_DIR` does.
-3. `stage_mailbox` refuses a mailbox root that holds `broker_dir`: with `broker_dir` set and its
-   resolved path inside the resolved mailbox root, `sys.exit` naming both (as `_refuse_store`,
-   `docker.py:394`). `_broker_paths` already refuses the key then (`broker_keys.py:62-70`), but
-   `stage_broker` only logs it and the launch goes on, so the mount would still expose the other
-   sessions' keys. Exit, not skip: a task-agent or ticket without its mailbox does not work.
+3. Dropped (user decision): `stage_mailbox` no longer refuses a mailbox root that contains
+   `broker_dir`. A mailbox root that holds `broker_dir` can now come only from the operator's own
+   user config; cld does not guard against that misconfiguration. `_broker_paths`
+   (`broker_keys.py:62-70`) still refuses the key, but `stage_broker` only logs it.
 
 Unchanged: the broker reads the repo `.env` as test and GraphQL secrets (`secrets.py`). Its own
 `_mailbox_root` (`secrets.py:116-121`) already reads only the user config and `broker.conf`.
@@ -670,8 +677,9 @@ works), `MANUAL_TESTS.md`.
    `base_image = "p"`. Expect `cfg.base_image == "p"`, no `CLD_BASE_IMAGE` in `os.environ`,
    `HOME` unchanged.
 2. `test_user_only_key_ignored_in_repo_config` (replaces `test_broker_dir_is_user_only`,
-   parametrized, `ids=["broker-dir", "mailbox-root"]`): user TOML sets the key to `/user/x`, repo
-   TOML to `/repo/x`. Expect `/user/x` and the "is ignored" warning on stderr.
+   parametrized, `ids=["broker-dir", "mailbox-root", "ssl-certs-path", "ssh-auth-sock"]`): user
+   TOML sets the key to `/user/x`, repo TOML to `/repo/x`. Expect `/user/x` and the "is ignored"
+   warning on stderr.
 3. Dropped (user decision): a mailbox root that contains `broker_dir` can now come only from the
    operator's own user config; cld does not guard against that misconfiguration.
 

@@ -160,7 +160,7 @@ def _write_authorized(authorized: Path, lines: list[str]) -> None:
 
 def _read_authorized(authorized: Path) -> list[str]:
     try:
-        return [line for line in authorized.read_text().splitlines() if line]
+        return [line for line in authorized.read_text(encoding="utf-8").splitlines() if line]
     except UnicodeDecodeError as e:
         raise BrokerKeyError(f"cannot read {authorized}: not UTF-8 ({e})") from e
 
@@ -215,8 +215,12 @@ def unregister(cfg: Config, session: str) -> None:
     if authorized.is_file():
         with open(f"{authorized}.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            lines = _read_authorized(authorized)
-            kept = [line for line in lines if _managed_session(line) != session]
-            if kept != lines:
-                _write_authorized(authorized, kept)
+            try:
+                lines = _read_authorized(authorized)
+            except BrokerKeyError as e:
+                log.warning("cannot drop the broker key line for %s: %s", session, e)
+            else:
+                kept = [line for line in lines if _managed_session(line) != session]
+                if kept != lines:
+                    _write_authorized(authorized, kept)
     shutil.rmtree(broker_dir / "sessions" / session, ignore_errors=True)
