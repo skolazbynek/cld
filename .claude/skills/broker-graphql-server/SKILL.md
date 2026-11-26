@@ -75,7 +75,7 @@ Give these the same long Bash `timeout` (`600000`) as test runs.
 
 | Message | What to do |
 |---|---|
-| `graphql_command is not set in <path>/.cld/config.toml` | The repo is not set up for a server. It is the user's host configuration: ask them to add it. Do not edit it yourself. |
+| `denied: no server command for <repo> -- [broker.server] command in its .cld/config.toml is empty` | The repo is not set up for a server. It is the user's host configuration: ask them to add the command (a trailing `: <note>` repeats the repo's own note). Do not edit it yourself. |
 | `exited before becoming healthy -- last logs:` | Read the logs in the error. An import or startup error from your change: fix it and start again. A `/secrets/.env: line N: ...: command not found` line means an unquoted value in the host `.env`. Anything else: tell the user. |
 | `did not become healthy within Ns` | Usually the server command binds `127.0.0.1` or the health path is wrong -- host configuration. Tell the user. |
 | `already running for repo <path>, not <path>` | Another repo's server is running. `stop_server` (any mounted `repo` name stops it), then start again. |

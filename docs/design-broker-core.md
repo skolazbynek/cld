@@ -62,7 +62,10 @@ Core (all under `broker/`):
 | `cld_broker/core.py` | new | `main`, `handle`, both routes, wire decoding, `parse_options`, the checks before an op, end handling, error handler, request log |
 | `cld_broker/caller.py` | new, from `823-946`, `2143-2149` | `SESSION_ENV`, `session_ok`, `container_state`, `LabelCaller`, `CliCaller`, `identify_ssh` |
 | `cld_broker/output.py` | new, from `1718-1757` | `Masker`, `masked_streams`, `run_child`, `cap_output` |
-| `cld_broker/host.py` | new, from `74-271`, `793-821` | `CONF`, `load_conf`, `setting`, `parse_env_text`, capture helpers, `out_strict`, `label`, `is_repo`, `host_registry`, `cld_conf_get` |
+| `cld_broker/host.py` | new, from `74-271`, `793-821` | `CONF`, `load_conf`, `setting`, `parse_env_text`, capture helpers, `out_strict`, `label`, `is_repo`, `host_registry` |
+| `cld_broker/settings.py` | new | the repo's `[broker]` settings from `<repo>/.cld/config.toml`, with the legacy flat keys (`docs/design-broker-test-jobs.md` §7) |
+| `cld_broker/testplan.py` | new | pure run planning: the leading `--max-runtime`, refused cache flags, `tests.addopts` env, runtime (`docs/design-broker-test-jobs.md` §7.4) |
+| `cld_broker/testruns.py` | new | the background run store: ids, locks, `meta.json`, state probe, finalize, sweep, retention (`docs/design-broker-test-jobs.md` §5) |
 | `cld_broker/store.py` | new, from `414-791` | store validation, `host_jj`, `host_git`, `store_mounts`, `require_jj_image`, `forget_workspace`, `commit_id` |
 | `cld_broker/secrets.py` | new, from `273-412`, `952-967` | `SecretsRefused`, `Secrets`, the resolver, the stage dir, `resolve_secrets_env_file` |
 | `cld_broker/runner.py` | new, from `773-783`, `983-1020` | `docker run` arguments shared by run-tests and graphql: `store_container_args`, venv cache, ssh-agent mount |
@@ -71,8 +74,9 @@ Actions (under `broker/cld_broker/actions/`):
 
 | File | Status | Action and ops |
 |---|---|---|
-| `__init__.py` | new | `REGISTRY`, built from an explicit tuple of the five modules' `ACTION` |
-| `run_tests.py` | new, from `1023-1036` | `run-tests` |
+| `__init__.py` | new | `REGISTRY`, built from an explicit tuple of the six modules' `ACTION` |
+| `run_tests.py` | new, from `1023-1036` | `run-tests` (start a background run) and `tests` (status, log, wait, cancel, sweep) |
+| `config.py` | new | `config`: the effective repo broker settings with their sources |
 | `listing.py` | new, from `1039-1066` | `list-containers`, `list-repos` |
 | `task_agent.py` | new, from `1069-1194` | `task-agent` start, status, logs, shutdown |
 | `jobs.py` | new, from `1197-1625` | `run` and `chain`: start, status, cancel |
@@ -149,7 +153,13 @@ A `revision` or `secrets` need other than `"none"` requires a `repo` need of `"m
 
 | Action | Op | Kinds | repo | revision | secrets | options |
 |---|---|---|---|---|---|---|
-| run-tests | | ALL | mounted | required | staged | raw (pytest) |
+| run-tests | | ALL | mounted | required | read | raw; own leading-option parse (`--max-runtime`) |
+| tests | status | ALL | optional | none | none | raw, at most 1 |
+| tests | log | ALL | optional | none | none | values `--tail --from` |
+| tests | wait | ALL | optional | none | none | values `--timeout` |
+| tests | cancel | ALL | optional | none | none | raw, exactly 1 |
+| tests | sweep | host | none | none | none | raw, none |
+| config | | ALL | mounted | none | read | raw, none |
 | list-containers | | ALL | none | none | none | raw, at most 1 |
 | list-repos | | ALL | none | none | none | raw, none |
 | task-agent | start | ticket, host | registry | none | none | values `-n --name -p --prompt --branch -m --model -r --revision --peer` (peer repeatable), flag `--shared-anchor` |
@@ -174,6 +184,11 @@ raw-URL query against a repo whose `.env` is refused is now denied too (accepted
 rules that are domain rules stay in the op: `@ref` positionals, chain `@<name>`, job names, the
 logs tail count, "a name or `--all`" for shutdown.
 
+The `tests` ops find runs by session and id, so `repo` is `optional`: a leading `--repo` is
+accepted and ignored, as for `run status` (`actions/jobs.py:408`). Every call still snapshots
+(`cld/broker.py:126-128`), but only `run-tests` uses the result. `config` reads the repo's
+`[broker]` settings with `secrets="read"` so a `.env` value inside a command stays masked.
+
 ### 3.3 Checks before the op runs
 
 `core.handle` runs these in order and calls the op only if all pass:
@@ -197,7 +212,8 @@ logs tail count, "a name or `--all`" for shutdown.
    `None`. `mounted`: `caller.repo(sel)` (single-repo default, as `LabelCaller.repo` today).
    `registry`: mounted name first, then the host registry (`resolve_task_agent_repo`, `1114`).
 9. **Revision.** `caller.revision(repo)`. `required` and `None`: denied.
-10. **Secrets.** `staged`: `resolve_secrets_env_file(repo)`. `read`: the same with
+10. **Secrets.** `load_settings(repo).base.project_dir` picks the directory; `staged`:
+    `resolve_secrets_env_file(repo, project_dir)`. `read`: the same with
     `stage=False`. Every `.env` value of 8 or more characters becomes a mask literal.
 
 Store validation stays where host jj and runner mounts need it (`host_jj`, `store_mounts`): the
@@ -455,7 +471,8 @@ start); for `mounted` ops `-C` is the repo, as today (`926-930`). Ops whose kind
 
 ## 6. Test plan
 
-Tests run with pytest through `cld broker run-tests` on the host (the `runtests` image).
+Tests run with pytest on the host through the broker's `run-tests` action (the `runtests` image;
+background runs are `docs/design-broker-test-jobs.md`).
 `pyproject.toml` adds `pythonpath = ["broker"]` so `cld_broker` imports. No test needs real
 docker, sshd or ssh-keygen. One case per guarantee; no variations.
 
@@ -577,7 +594,7 @@ Surface: `cld.broker_keys.register(cfg, session) -> Path`, `unregister(cfg, sess
     `TestAliasNoFollow`, `TestGraphqlConfigChecks`, `TestGraphqlFailureMessages`,
     `TestGraphqlSweepRoute` (now `run graphql sweep`), `TestGraphqlStartLeftover`.
 
-Other suites: `tests/test_docker.py` `stage_broker` cases (`700-735`, `910-961`, `1708-1711`)
+Other test files: `tests/test_docker.py` `stage_broker` cases (`700-735`, `910-961`, `1708-1711`)
 move to `broker_dir` with `generate_key` and `container_names` patched;
 `tests/test_cli_container.py:174`, `:386` assert `broker_dir`.
 
@@ -596,7 +613,7 @@ Order and parallelism. Parallel tasks touch disjoint files.
 | 4 | **Host identity** | `cld/broker_keys.py`, `cld/docker.py`, `cld/config.py`, `cld/config.default.toml`, `cld/ticket.py`, `cld/cli.py`, `tests/test_docker.py` | 1 | `tests/test_broker_keys.py` (cases 7-8) and `tests/test_docker.py` pass |
 | 5 | **Client** | `cld/broker.py`, `cld/cli_container.py`, `tests/test_broker.py` (replacements), `tests/test_cli_container.py` | 1 | `tests/test_broker.py` (case 9 included), `tests/test_cli_container.py`, `tests/test_mailbox.py`, `tests/test_graphql_mcp.py` pass |
 | 6 | **Operator scripts** | `broker/cld-brokerctl.sh`, `broker/keygen.sh`, `broker/sshd_cld_broker.conf`, `broker/broker.conf.sample` | this plan | `bash -n` clean; `install` into a temp `CLD_BROKER_DIR` gives a tree where `python3 <dir>/cld-broker.py graphql sweep` runs from another cwd |
-| 7 | **Registry wired, full suite** | `broker/cld_broker/actions/__init__.py` (lists the five modules' `ACTION`) | 3a-3d, 4, 5 | `tests/test_broker_core.py` case 1, and the whole suite, pass |
+| 7 | **Registry wired, full test run** | `broker/cld_broker/actions/__init__.py` (lists the six modules' `ACTION`) | 3a-3d, 4, 5 | `tests/test_broker_core.py` case 1, and the whole test run, pass |
 | 8 | **Docs and prompts** | `broker/README.md`, `broker-setup-home.md`, `docs/design-cld-broker.md`, `MANUAL_TESTS.md`, the three skills, `imgs/claude-devcontainer/container-init.sh`, comment paths in `cld/log.py`, `cld/names.py`, `cld/manifest.py`, `cld/vcs/jj.py`, `cld/vcs/git.py` | 2-7 | no reference to `broker_key`, `_DEFAULT_USER`, exit 2/3 refusals or the single-file install remains (`grep`) |
 | 9 | **Host check (manual, operator)** | none | 4-8 | `MANUAL_TESTS.md` broker section: install, start, run-tests from a ticket; a ticket's key used with a body naming another session gets 80; a stopped container's key gets 81; `requests.log` shows the three |
 

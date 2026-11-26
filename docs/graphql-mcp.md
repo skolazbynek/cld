@@ -35,23 +35,31 @@ claude mcp add -s user graphql-tester -- /path/to/cld/scripts/mcp/run-graphql.sh
 Per-repo, add to `.cld/config.toml`:
 
 ```toml
-graphql_command = "poetry run python manage.py runserver 0.0.0.0:$GQL_PORT"
-graphql_port = "8000"            # optional, default 8000
-graphql_health_path = "/graphql" # optional, default /graphql
+[broker.server]
+command = "poetry run python manage.py runserver 0.0.0.0:$GQL_PORT"
+port = 8000              # optional, default 8000
+health_path = "/graphql" # optional, default /graphql
+note = ""                # optional; shown when command is empty
 ```
 
-`graphql_command` **must** bind `0.0.0.0`, not `127.0.0.1` -- see
+`command` **must** bind `0.0.0.0`, not `127.0.0.1` -- see
 `graphqlserver/README.md`'s "one thing to get right" section for why.
 
-`graphql_command`, `graphql_port`, and `graphql_health_path` are read from the
-repo's **host checkout** (`.cld/config.toml` as it stands on disk when a
-lifecycle op runs), not from the session's revision -- so editing config takes
-effect on the next `start`/`restart` regardless of what the session's `@` is
-on, unlike the server's own code, which is materialized fresh at that revision
-every time (`graphqlserver/entrypoint.sh`). The broker reads the file without
-following a symlink. `graphql_port` must be a port number (1-65535) and
-`graphql_health_path` must be a path starting with `/`; otherwise the broker
-refuses the `graphql` op with exit 81.
+The legacy flat keys `graphql_command`, `graphql_port` and
+`graphql_health_path` still work; `cld broker config` marks them `legacy` and
+tells you where to move them. A `[broker] timezone` is passed to the server as
+`TZ`.
+
+These settings are read from the repo's **host checkout** (`.cld/config.toml`
+as it stands on disk when a lifecycle op runs), not from the session's
+revision -- so editing config takes effect on the next `start`/`restart`
+regardless of what the session's `@` is on, unlike the server's own code,
+which is materialized fresh at that revision every time
+(`graphqlserver/entrypoint.sh`). The broker reads the file with `tomllib`,
+without following a symlink, so values need no quoting. `port` must be an
+integer 1-65535 (a legacy `graphql_port` may be a numeric string) and
+`health_path` must be a path starting with `/`; otherwise the broker refuses
+the `graphql` op with exit 81, naming the file and the key.
 
 Editing `cld/mcp/graphql.py` needs `cld build` + a container restart: `cld/`
 is `COPY`'d into the image, not bind-mounted.
@@ -62,7 +70,7 @@ is `COPY`'d into the image, not bind-mounted.
 
 | Tool | Purpose |
 |---|---|
-| `start_server` | Start this session's server at its current revision. Idempotent -- returns existing status if already running. Requires `graphql_command`. |
+| `start_server` | Start this session's server at its current revision. Idempotent -- returns existing status if already running. Requires `[broker.server] command`. |
 | `stop_server` | Stop it. |
 | `restart_server` | Stop + start -- use after editing code or config the server serves. |
 | `server_status` | `not_started` / `starting` / `running` / `exited`, with port/endpoint/revision/container when running, plus `stale` (true if the running server's revision no longer matches the session's tip -- `restart_server` fixes it; null if there's nothing to compare). |

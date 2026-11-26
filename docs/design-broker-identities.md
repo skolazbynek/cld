@@ -211,10 +211,9 @@ Literals are replaced longest first, by one compiled alternation, line by line, 
 `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`, becomes `<redacted:jwt>`.
 
 **Every output path uses it:** graphql `query`, `introspect`, `logs`, the logs `start`
-dumps on failure, hook stderr; `config` (profile 6.1); test-jobs `log`, `result`, the
-digest, `log --follow` and attached `run-tests` (test-jobs 4.1). Any new output path must
-call it. The one exception is the synchronous `run-tests` fallback, which streams from
-`docker run` unmasked as today until test-jobs package 9 removes it.
+dumps on failure, hook stderr; `config` (profile 6.1); test-jobs `status`, `log`,
+`wait` and the digest (test-jobs §4). Any new output path must call it. There is no
+synchronous `run-tests` path any more: test-jobs package 9 removed it.
 
 Header values never appear in argv, in broker stderr or in the `identities` output.
 

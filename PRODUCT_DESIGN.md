@@ -115,8 +115,10 @@ path = "~/projects/diskuze-api"
 - No under-`$HOME` constraint (that was a placeholder artifact).
 - `cld repos` lists the registry; `cld repos add <name> <path>` /
   `cld repos rm <name>` edit it.
-- Per-repo `.cld/config.toml` inside each repo keeps its v1 meaning
-  (`pyproject_dir`, graphql keys) and is read per repo. `ignore_gitignore` is
+- Per-repo `.cld/config.toml` inside each repo keeps its v1 meaning and is
+  read per repo: the broker's `[broker]` table (`project_dir`, `timezone`,
+  `tests.*`, `server.*`) plus the legacy flat `pyproject_dir` and graphql
+  keys. `ignore_gitignore` is
   off: listed files are skipped with a warning. `home_mounts_always` and
   `home_mounts_devcontainer` are read from the user config only.
 

@@ -30,7 +30,7 @@ No overlap: live anchor trees checked host-wide (jj repos only).
 
 **Workspace files:** `ignore_gitignore` is off: listed files are skipped with a warning. No host checkout file reaches a container.
 
-**Broker:** SSH ForceCommand for tests, container enumeration, task-agent lifecycle and the GraphQL server. Runner and server containers get the same store-only mounts at `/repo` and a private 0600 copy of `.env`, read without following symlinks. See `broker/README.md`.
+**Broker:** SSH ForceCommand for tests, container enumeration, task-agent lifecycle and the GraphQL server. `cld broker run-tests` starts a background run and prints its id; `cld broker tests status|log|wait|cancel` follows it, and `cld broker config` shows the effective repo broker settings. Repo broker settings live in the `[broker]` table of `<repo>/.cld/config.toml`. Runner and server containers get the same store-only mounts at `/repo` and a private 0600 copy of `.env`, read without following symlinks. See `broker/README.md`.
 
 **Broker run/chain:** a ticket container starts `cld run` / `cld chain` on a committed change in its own tree through the broker (`start|status|wait|cancel`, at most 2 live jobs). See skill `broker-run-chain`.
 

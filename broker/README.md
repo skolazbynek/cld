@@ -55,6 +55,11 @@ pytest uses 0-5, docker 125-127, jj and typer 1-2, so 80-83 do not collide.
 The client logs a hint on 255: the broker is down, or this container's key is
 not registered.
 
+Two actions carry their own codes on top of the table. `run-tests` returns 0
+when it started the run; `tests wait` returns pytest's 0-5 for a `finished`
+run, 86 for any other end and 124 while the run is still going (call it
+again). 86 and 124 collide with neither pytest nor 80-83.
+
 ## Request log and masking
 
 Every request appends one JSON line to `REQUEST_LOG` (default
@@ -76,8 +81,11 @@ every `.env` value of 8 or more characters, replaced with `<redacted:env>`.
 | `cld_broker/caller.py` | the ssh route (`LabelCaller`) and the host route (`CliCaller`) |
 | `cld_broker/output.py` | masking streams, `run_child`, output caps |
 | `cld_broker/host.py`, `store.py`, `secrets.py`, `runner.py` | host helpers, store checks, `.env` staging, shared `docker run` args |
-| `cld_broker/actions/` | `run_tests`, `listing`, `task_agent`, `jobs`, `graphql`; `REGISTRY` lists them |
-| `broker.conf.sample` | broker-wide config (images, PATH, ssh-agent socket, `REQUEST_LOG`) |
+| `cld_broker/settings.py` | the repo's `[broker]` settings from `<repo>/.cld/config.toml`, with the legacy flat keys |
+| `cld_broker/testplan.py` | pure run planning: the leading `--max-runtime`, refused cache flags, `tests.addopts` env, runtime |
+| `cld_broker/testruns.py` | the run store: ids, locks, `meta.json`, state probe, finalize, sweep, retention |
+| `cld_broker/actions/` | `run_tests` (`run-tests`, `tests`), `config`, `listing`, `task_agent`, `jobs`, `graphql`; `REGISTRY` lists them |
+| `broker.conf.sample` | broker-wide config (images, PATH, ssh-agent socket, `REQUEST_LOG`, the `TESTS_*` run settings) |
 | `sshd_cld_broker.conf` | sample config for the dedicated `sshd` instance |
 | `keygen.sh` | host key, empty `broker_authorized_keys`, `known_hosts` |
 | `cld-brokerctl.sh` | install and operate the sshd; run an action from the host |
@@ -87,7 +95,10 @@ every `.env` value of 8 or more characters, replaced with `<redacted:env>`.
 Assumes the `runtests` image is built (`../runtests/build.sh`) and the docker
 socket is **not** exposed to any container. The broker refuses a runner or
 server image whose label `org.cld.jj-version` is missing or older than 0.38:
-rebuild an image made before that label with its `build.sh`.
+rebuild an image made before that label with its `build.sh`. `run-tests`
+additionally refuses a runner image without `org.cld.runtests-api=2`, and the
+graphql action warns once about a server image without `org.cld.tzdata=1` when
+a repo sets a `timezone`.
 
 ```bash
 BROKER="$HOME/.cld/broker"
@@ -99,6 +110,10 @@ cld-brokerctl install               # copy cld-broker.py + cld_broker/ into $BRO
 
 `broker.conf` is found through `CLD_BROKER_CONF`, which the sshd config sets.
 Nothing is per-repo: the repo and its secrets path are resolved per request.
+Background test runs read their broker-wide limits from it too:
+`TESTS_RUNS_ROOT` (default `~/.cld/runs`), `TESTS_MAX_RUNTIME`,
+`TESTS_MAX_ACTIVE`, `TESTS_KEEP_DAYS`, `TESTS_LOG_MAX_BYTES` and
+`TESTS_CANCEL_GRACE`.
 
 Edit `sshd_cld_broker.conf` (`AllowUsers`, `ListenAddress`, `<broker-dir>`
 paths). Keep `PermitUserEnvironment CLD_BROKER_SESSION` and add no `AcceptEnv`;
@@ -118,6 +133,7 @@ There is no restart after `install`; each request is a new process. Run
 ```
 cld-brokerctl start | restart | shutdown | status | logs [N] | requests [N]
 cld-brokerctl graphql-sweep      # run graphql sweep (after a host reboot)
+cld-brokerctl sweep              # graphql sweep and tests sweep
 cld-brokerctl run [-C <repo>] [-r <revset>] [-s <session>] [--repo <name>] <action> [args...]
 ```
 
@@ -140,8 +156,15 @@ resolves `<name>` in the host registry.
 
 Kinds: `ticket`, `task-agent` and `host` (the `cld-brokerctl run` route).
 
-- `run-tests` -- pytest in the `runtests` container, at the caller's revision,
-  with a private copy of the repo's `.env`.
+- `run-tests` -- starts one background pytest run in the `runtests` container,
+  at the caller's revision, with a private copy of the repo's `.env`, and
+  returns at once with the run's id. The run survives the client: its state
+  and full log live under `TESTS_RUNS_ROOT` on the host.
+- `tests` -- `status`, `log`, `wait` and `cancel` for the caller's own runs;
+  `sweep` is host-only. `wait` blocks at most 420 s and returns pytest's 0-5
+  for a finished run, 86 for any other end and 124 while it still runs.
+- `config` -- read-only: every effective repo broker setting from
+  `<repo>/.cld/config.toml`, with the source of each value.
 - `list-containers`, `list-repos` -- read-only enumeration for the messenger,
   `cld task-agent status` and `cld repos`.
 - `task-agent` -- `start` (ticket and host only), `status`, `logs`, `shutdown`.
@@ -157,6 +180,15 @@ first. On a jj repo that is the workspace tip, `<session>@`, so uncommitted
 edits are part of the run. On a git repo it is the commit of
 `refs/heads/<session>`: **only committed work is tested or served**. The host
 route takes a jj revset and works on jj repos only.
+
+`run-tests` refuses a conflicted jj revision (exit 81) and a runner image
+without the label `org.cld.runtests-api=2`: an image from before background
+runs must be rebuilt with `runtests/build.sh`.
+
+The runner and the graphql server are separate actions: `cld broker run-tests`
+only starts a run, and `cld broker tests` follows it.
+The run's full log and state stay on the host under `TESTS_RUNS_ROOT`, so a
+lost client loses nothing.
 
 `task-agent start` polices its argv: `--force` and a caller-supplied
 `--parent` are denied (`--parent` is set by the broker), a prompt ref must be

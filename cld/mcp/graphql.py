@@ -96,7 +96,7 @@ def start_server(repo: str = "") -> dict:
     returns its current status, without restarting it -- if the session has
     kept editing since then, that status's `stale: true` means the running
     server is serving an older revision; call `restart_server` to bring it
-    up to date. The repo must set `graphql_command` in its `.cld/config.toml`
+    up to date. The repo must set `[broker.server] command` in its `.cld/config.toml`
     (see docs/graphql-mcp.md); this is a slow path, every start/restart pays
     a fresh `poetry install`.
 

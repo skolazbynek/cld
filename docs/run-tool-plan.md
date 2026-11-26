@@ -1,5 +1,7 @@
 # Run-tool plan: broker `run-tests` and the GraphQL server
 
+> Superseded / historical: the current design is `docs/design-broker-test-jobs.md`.
+
 Ticket CLD-001 (internal). Date: 2026-10-21.
 
 The plan covers two broker features:

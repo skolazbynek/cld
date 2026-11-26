@@ -780,7 +780,7 @@ def repos_add(
     name: str = typer.Argument(..., help="Registry name; becomes the ticket subdir name"),
     path: str = typer.Argument(..., help="Host path of the repo"),
     default_rev: str = typer.Option("", "--default-rev", help="Anchor revision offered at launch (default: trunk())"),
-    bootstrap: bool = typer.Option(False, "--bootstrap", help="Run poetry install in the repo's pyproject_dir on first boot"),
+    bootstrap: bool = typer.Option(False, "--bootstrap", help="Run poetry install in the repo's [broker] project_dir on first boot"),
 ):
     """Register a repo in ~/.config/cld/config.toml."""
     cfg = Config.from_env()  # ensures the user config exists

@@ -85,7 +85,7 @@ cld repos add lide-api ~/projects/lide-api [--default-rev R] [--bootstrap]
 cld repos rm lide-api                            # refused while a ticket container mounts it
 ```
 
-Each entry is a `[repos.<name>]` TOML table: `path`, optional `default_rev` (anchor offered at launch; empty means `trunk()`), and `bootstrap` (run `poetry install` in the repo's `pyproject_dir` on first boot). `cld repos add/rm` rewrites the config with tomlkit, preserving your comments and unrelated keys. Ad-hoc paths are also accepted at launch (the basename becomes the subdir name).
+Each entry is a `[repos.<name>]` TOML table: `path`, optional `default_rev` (anchor offered at launch; empty means `trunk()`), and `bootstrap` (run `poetry install` in the repo's `[broker] project_dir` on first boot; legacy `pyproject_dir` still works). `cld repos add/rm` rewrites the config with tomlkit, preserving your comments and unrelated keys. Ad-hoc paths are also accepted at launch (the basename becomes the subdir name).
 
 ### Lifecycle
 
@@ -423,7 +423,7 @@ Full set of keys:
 | `base_image` | string | `"claude-base:latest"` | Common base Docker image |
 | `devcontainer_image` | string | `"claude-devcontainer:latest"` | Devcontainer image (`cld task-agent`, ticket containers) |
 | `run_image` | string | `"claude-run:latest"` | One-shot run image (`cld run`) |
-| `pyproject_dir` | string | `"."` | Directory (relative to repo root) holding `pyproject.toml` and `.env`. Not a `Config` field -- read directly out of `.cld/config.toml` by the broker on the host, for its `PROJECT_SUBDIR` and secrets path (see "Host-side test running" in `CLAUDE.md`) |
+| `broker.project_dir` | string | `"."` | In the repo's `.cld/config.toml` `[broker]` table: directory (relative to repo root) holding `pyproject.toml` and `.env`, for the broker's `PROJECT_SUBDIR`, secrets path and the ticket bootstrap. Not a `Config` field; the legacy flat `pyproject_dir` key still works (the broker's `settings.py` reads both, and `cld broker config` marks a legacy value) |
 | `ssl_certs_path` | string | `""` | Opt-in override: host path (dir or PEM file) that **replaces** the baked CA bundle. Empty = use the baked bundle. User config only (a repo's `.cld/config.toml` value is ignored with a warning) |
 | `home_mounts_always` | array of strings | `[".claude.json", ".config/anthropic", ".config/claude", ".config/jj"]` | RO `$HOME` paths staged into every container. User config only (a repo's `.cld/config.toml` value is ignored with a warning). A path must be relative, with no `..`, no symlink in it and no overlap with a repo; others are skipped with a warning |
 | `home_mounts_devcontainer` | array of strings | `[".gitconfig", ".bashrc", ".config/nvim", ".local/state/nvim", ".cache/nvim"]` | Additional RO `$HOME` paths staged only for interactive devcontainer sessions. Same rules as `home_mounts_always` |
@@ -443,7 +443,7 @@ Full set of keys:
 | `log_color` | string | `"auto"` | ANSI color in log output: `auto` (TTY-detect) / `always` / `never` |
 | `debug` | bool | `false` | Diagnostics flag; back-compat alias for `log_level = "DEBUG"` when `log_level` is otherwise unset |
 
-Every key above also has a `CLD_*` env var equivalent that overrides it (see below) except the array-typed ones (`home_mounts_always`, `home_mounts_devcontainer`, `ignore_gitignore`), the `repos` registry table, and `pyproject_dir` (not a `Config` field), which are TOML-only.
+Every key above also has a `CLD_*` env var equivalent that overrides it (see below) except the array-typed ones (`home_mounts_always`, `home_mounts_devcontainer`, `ignore_gitignore`), the `repos` registry table, and the repo-layer `broker` table (including its legacy flat keys such as `pyproject_dir`), which are TOML-only.
 
 ### `CLD_*` env vars (defaults shown)
 

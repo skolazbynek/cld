@@ -45,7 +45,8 @@ home_mounts_devcontainer = [
 # Names become the subdirectory names inside the ticket root, so kebab-case
 # only (lowercase letters, digits, dashes). Manage with `cld repos add/rm`,
 # or edit by hand. default_rev is the anchor offered at launch (empty =
-# trunk()); bootstrap = true runs poetry install in the repo's pyproject_dir
+# trunk()); bootstrap = true runs poetry install in the repo's `[broker]
+# project_dir` (from its .cld/config.toml; legacy `pyproject_dir` still works)
 # on first boot.
 # [repos.my-api]
 # path = "~/projects/my-api"

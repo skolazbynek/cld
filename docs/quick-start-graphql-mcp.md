@@ -37,10 +37,14 @@ cld build
 In the repo's `.cld/config.toml`:
 
 ```toml
-graphql_command = "poetry run python manage.py runserver 0.0.0.0:$GQL_PORT"
-graphql_port = "8000"            # optional, default 8000
-graphql_health_path = "/graphql" # optional, default /graphql
+[broker.server]
+command = "poetry run python manage.py runserver 0.0.0.0:$GQL_PORT"
+port = 8000              # optional, default 8000
+health_path = "/graphql" # optional, default /graphql
 ```
+
+The legacy flat keys `graphql_command`, `graphql_port` and
+`graphql_health_path` still work, with a `legacy` mark in `cld broker config`.
 
 ## Then, in the container
 
@@ -52,11 +56,11 @@ probe waits for the server before returning.
 
 ## Three things that silently break setup
 
-- **Quote every value in `.cld/config.toml`.** The broker's parser reads
-  double-quoted strings only, so `graphql_port = 8000` reads back as unset,
-  not as `8000`.
-- **`graphql_command` must bind `0.0.0.0`, not `127.0.0.1`** — otherwise the
+- **`[broker.server] command` must bind `0.0.0.0`, not `127.0.0.1`** — otherwise the
   port publishes but nothing answers. See `graphqlserver/README.md`.
+- **Values need no quoting.** The broker reads `.cld/config.toml` with
+  `tomllib`, so `port = 8000` is fine; `cld broker config` shows the effective
+  values and any bad key.
 - **The MCP only appears in a container that has the broker wired**
   (`broker_dir` set in cld config) and was started from an image built after
   this change. Adding it inside a container does nothing

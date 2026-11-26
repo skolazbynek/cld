@@ -54,6 +54,13 @@ and sourced into the server's environment only.
 | `VENV_CACHE` | `-e` | `on` | `on`, `off`, or `rebuild` (rebuild this key's venv) |
 | `VENV_CACHE_KEEP` | `-e` | `10` | most recently used venvs kept in the cache |
 
+Broker-set values win over the secrets file. The entrypoint saves
+`POETRY_INSTALL_ARGS`, `TZ`, `REVISION`, `PROJECT_SUBDIR`, `GQL_WORKSPACE`,
+`GQL_PORT` and `GQL_COMMAND` before sourcing it and restores the ones that were
+set; a variable the broker did not set (e.g. `TZ` when the settings set no
+timezone) may come from the file. `POETRY_INSTALL_ARGS` defaults only when
+unset, so an empty value stays empty.
+
 Requires **Poetry 2.x** (the image ships 2.5.1): it reads PEP 621 `[project]`
 metadata, which Poetry 1.x does not.
 
@@ -63,7 +70,7 @@ metadata, which Poetry 1.x does not.
 `127.0.0.1` (a very common framework default) makes the server unreachable from
 outside its own network namespace -- including from the host that published the
 port. This is the single most likely misconfiguration when wiring a new repo's
-`graphql_command`; if `graphql start` times out in its readiness probe with no
+`[broker.server] command`; if `graphql start` times out in its readiness probe with no
 obvious error in the logs, check this first.
 
 The container exits with the server process's exit code (the entrypoint `exec`s

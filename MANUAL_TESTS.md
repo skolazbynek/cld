@@ -71,8 +71,9 @@ If this fails, spawn/reap steps won't work but read-only steps (`status`,
   task-agent (or the master) already owns that anchor; reap it first
   (task-agent handoffs are strictly reap-then-spawn).
 - Broker-side failures (wrong target, SSH key/known_hosts issues reaching the sibling
-  host) surface as broker errors on stdout — cross-check
-  `cld broker run-tests -k login -x <target>` manually if the error is opaque.
+  host) surface as broker errors on stdout — cross-check by starting
+  `cld broker run-tests -k login -x <target>` manually and reading
+  `cld broker tests wait <id>` / `cld broker tests log <id>`, if the error is opaque.
 
 ---
 
@@ -247,8 +248,9 @@ Run once as a final smoke test after any change to task-agent code:
 
 ## 7. GraphQL broker (`cld broker graphql`, `docs/impl-graphql-broker-plan.md`)
 
-Prerequisites: the target repo has `graphql_command` set in `.cld/config.toml`
-(binding `0.0.0.0`, see `docs/graphql-mcp.md`), and `GRAPHQL_IMAGE` is built
+Prerequisites: the target repo has a `[broker.server] command` in
+`.cld/config.toml` (binding `0.0.0.0`, see `docs/graphql-mcp.md`; the legacy
+flat `graphql_command` still works), and `GRAPHQL_IMAGE` is built
 (`graphqlserver/build.sh` or equivalent).
 
 ### 7.1 Start / query / restart-after-edit / stop
@@ -324,17 +326,18 @@ Prerequisites: the target repo has `graphql_command` set in `.cld/config.toml`
    `GRAPHQL_URL_ALLOWLIST` entry) — expect `denied: host '...' is not in
    GRAPHQL_URL_ALLOWLIST ...`.
 
-### 7.4 Missing `graphql_command`
+### 7.4 Missing server command
 
 **Steps**
 
-1. In a repo/`.cld/config.toml` with no `graphql_command` set, call
-   `start_server`.
+1. In a repo/`.cld/config.toml` with no `[broker.server] command` and no legacy
+   `graphql_command`, call `start_server`.
 
 **Observe / confirm**
 
-- Denial names the missing `graphql_command`, not a generic broker/docker
-  error.
+- Denial reads `denied: no server command for <repo> -- [broker.server]
+  command in its .cld/config.toml is empty` (plus `: <note>` when
+  `[broker.server] note` is set), not a generic broker/docker error.
 
 ### 7.5 `check_url_allowlisted` URL-parsing cases (C1)
 
@@ -546,8 +549,8 @@ With W4, the same checks apply behind `cld start` / `cld stop` /
 **Steps**
 
 1. Register a python repo with `cld repos add <name> <path> --bootstrap`
-   (and, if its pyproject lives in a subdir, `pyproject_dir` in the repo's
-   `.cld/config.toml`).
+   (and, if its pyproject lives in a subdir, `[broker] project_dir` in the
+   repo's `.cld/config.toml`; the legacy `pyproject_dir` still works).
 2. Launch a ticket with it.
 
 **Observe / confirm**
@@ -575,15 +578,17 @@ repo its own folder, `~/.cld/cache/repos/<name>-<hash>/`; below it is called
 
 **Steps**
 
-1. `rm -rf ~/.cld/cache`, then `cld broker run-tests -k <any>` from the master.
-2. Run it again.
+1. `rm -rf ~/.cld/cache`, then `cld broker run-tests -k <any>` from the master;
+   note the id and follow it with `cld broker tests wait <id>`.
+2. Start and wait for a second run the same way.
 
 **Observe / confirm**
 
-- First run output starts with `[venv-cache] miss, building: <key>`;
-  `<repo cache>/venvs/<key>` exists afterwards.
-- Second run shows `[venv-cache] hit: <key>` and installs only the project
-  itself; it is clearly faster than the first.
+- The first run's log (`cld broker tests log <id> --from 1`) starts with
+  `[venv-cache] miss, building: <key>`; `<repo cache>/venvs/<key>` exists
+  afterwards.
+- The second run's log shows `[venv-cache] hit: <key>` and installs only the
+  project itself; it is clearly faster than the first.
 - `cld broker graphql start` for the same repo also hits its own key (the image
   id differs from `runtests`, so it misses once first).
 - No `cp: preserving times` lines anywhere in the output: before the restore
@@ -596,9 +601,10 @@ repo its own folder, `~/.cld/cache/repos/<name>-<hash>/`; below it is called
 1. On the host, edit a tracked file in the repo's default workspace without
    running any jj command; note the latest operation with
    `jj -R <repo> --ignore-working-copy op log -n1`.
-2. Run `cld broker run-tests -k <any>` from a container, then
-   `cld broker graphql start` and `stop`.
-3. Edit a file in the container during a run (rewrites the run's base).
+2. Start `cld broker run-tests -k <any>` from a container and follow it with
+   `cld broker tests wait <id>`, then `cld broker graphql start` and `stop`.
+3. Edit a file in the container right after `run-tests` returned, while the
+   run is still live.
 
 **Observe / confirm**
 
@@ -606,11 +612,10 @@ repo its own folder, `~/.cld/cache/repos/<name>-<hash>/`; below it is called
   operation from user `runtests` or `graphqlserver`; the host edit is still
   unsnapshotted.
 - After each run, `jj workspace list` shows no `runtests-*` workspace, and
-  `jj log -r 'heads(all())'` shows no new commit from those users -- also
-  for the run whose base was rewritten in step 3.
-- After step 3, `jj log` shows the container's change once, not as a
-  divergent pair (`??` after the change id): the runner builds on the
-  change's current commit, never on the hidden one the broker resolved.
+  `jj log -r 'heads(all())'` shows no new commit from those users.
+- The run started in step 3 finishes on the old content (its log shows the
+  file as it was at start): the revision is fixed at start and the runner
+  writes nothing to the store.
 
 ### 9.2 Lock file change
 
@@ -628,12 +633,12 @@ repo its own folder, `~/.cld/cache/repos/<name>-<hash>/`; below it is called
 **Steps**
 
 1. With an empty cache, start two `run-tests` at once (two task-agents, or two
-   shells).
+   shells), then `cld broker tests wait <id>` both.
 
 **Observe / confirm**
 
-- One logs `miss, building`, the other waits and then logs
-  `hit after waiting for another build`; both pass.
+- One log shows `miss, building`, the other waits and then logs
+  `hit after waiting for another build`; both runs finish with exit 0.
 - No `.tmp-*` dirs remain in `<repo cache>/venvs`.
 
 ### 9.4 Disabled / rebuild / eviction
@@ -657,12 +662,16 @@ repo its own folder, `~/.cld/cache/repos/<name>-<hash>/`; below it is called
 
 **Steps**
 
-1. With an empty cache, start `run-tests` and `docker rm -f` the runtests
-   container during the `miss, building` phase.
+1. With an empty cache, `cld broker run-tests` and, during the
+   `miss, building` phase (follow `cld broker tests log <id>`), remove the
+   run's container: `docker rm -f $(docker ps --filter
+   label=org.cld.rt-id=<id> --format '{{.Names}}')`.
 2. Run tests again.
 
 **Observe / confirm**
 
+- `cld broker tests status <id>` reports the removed run as `lost` (or
+  `crashed`), and `cld broker tests wait <id>` exits 86.
 - The second run builds normally (the lock died with the container) and the
   stale `.tmp-*` dir is gone after it publishes.
 
@@ -838,18 +847,22 @@ sources.
 
 **Steps**
 
-1. `cld broker run-tests --repo lide <one test>` from a ticket.
+1. `cld broker run-tests --repo lide <one test>` from a ticket, then
+   `cld broker tests wait <id>`.
 2. `graphql start`, `query` and `endpoints`.
-3. `docker inspect` of the running server.
-4. On the host, make `api/.env` a symlink, then run `run-tests` again. Restore
-   the file.
+3. `docker inspect` of the run's container (while it runs, or its id from
+   `cld broker tests status <id>`) and of the running server.
+4. On the host, make `api/.env` a symlink, then start `run-tests` again.
+   Restore the file.
 
 **Observe / confirm**
 
-- Step 1 passes and sees a `.env` value.
-- Step 3: `/secrets/.env` comes from the stage dir, not from the repo. `/repo`
-  has the eleven store rows. `CapDrop` is `ALL` and `SecurityOpt` holds
-  `no-new-privileges`.
+- Step 1 finishes `finished`, exit 0, and sees a `.env` value.
+- Step 3: the run container's `/secrets/.env` comes from the run's own
+  `<TESTS_RUNS_ROOT>/<session>/<id>/env` copy (0600, deleted at finalize),
+  never from the repo or the stage dir; the server's still comes from the
+  stage dir. `/repo` has the eleven store rows. `CapDrop` is `ALL` and
+  `SecurityOpt` holds `no-new-privileges`.
 - Step 4 exits 81 with `denied: secrets file <source>: …`. The message names the
   source, not the copy.
 
@@ -857,7 +870,7 @@ sources.
 
 **Steps**
 
-1. Run `cld broker run-tests` once on each repo.
+1. Run `cld broker run-tests` once on each repo and wait for each run.
 2. `ls ~/.cld/cache ~/.cld/cache/repos`
 
 **Observe / confirm**
@@ -928,12 +941,13 @@ the **host** and from one real ticket container.
 
 1. `cld-brokerctl install` then `cld-brokerctl restart`.
 2. `cld-brokerctl status` — expect running.
-3. From a ticket container that mounts a repo: `cld broker run-tests -q`.
+3. From a ticket container that mounts a repo: `cld broker run-tests -q`,
+   note the printed id, then `cld broker tests wait <id>`.
 
 **Observe / confirm**
 
-- Step 3 runs pytest on the host and streams masked output back; exit 0/1 is
-  pytest's.
+- Step 3 starts a background run: `wait` exits with pytest's 0/1, and
+  `cld broker tests log <id>` returns masked output.
 - `ls "$HOME/.cld/broker/sessions/<ticket>"` holds a `key` and `key.pub`;
   `broker_authorized_keys` has exactly one line for that ticket, starting with
   `restrict,environment="CLD_BROKER_SESSION=<ticket>"`.
@@ -995,3 +1009,204 @@ host usually does not; skip the check for this host-only run.)
 - The stopped-container line has `outcome: "denied"`, `exit: 81`, and a
   `reason` naming the missing running container.
 - Args and reasons are masked; no `.env` value appears.
+
+## 12. Background test runs and repo broker settings (`docs/design-broker-test-jobs.md` 10.2)
+
+Host checks for background test runs (section 10.2 of
+`docs/design-broker-test-jobs.md`). Prerequisites: `cld-brokerctl install` and
+`restart` after the upgrade, both images rebuilt (runner label
+`org.cld.runtests-api=2`), and `broker.conf` with the default `TESTS_*` values
+unless a check says otherwise. Use lide and diskuze. lide's
+`.cld/config.toml` must name its project dir (`[broker] project_dir = "api"`,
+or the legacy flat `pyproject_dir`).
+
+### 12.1 Timezone in the runner image
+
+**Steps**
+
+1. `docker run --rm --entrypoint date -e TZ=Europe/Prague runtests:latest`
+
+**Observe / confirm**
+
+- Prints CET or CEST, not UTC.
+
+**Debug if it fails**
+
+- UTC means the image lacks `tzdata`: rebuild it (`runtests/build.sh`).
+
+### 12.2 A lide run returns at once
+
+**Steps**
+
+1. From a ticket that mounts lide: `cld broker run-tests --repo lide tests/unit -x`
+   (paths are relative to the project dir `api`; `api/tests/unit` would reach
+   pytest unchanged and fail with exit 4).
+2. `cld broker tests wait <id>`
+
+**Observe / confirm**
+
+- Step 1 prints `started: <id>` within seconds and returns; the start block
+  shows `pytest cwd: api` and `pytest args: -x tests/unit` -- the args pass
+  through unchanged.
+- Step 2 ends `finished`, exit 0.
+
+### 12.3 The revision is fixed at start
+
+**Steps**
+
+1. Run `cld broker run-tests` on a test run that prints a file.
+2. Edit that file right after step 1 returns, while the run is live.
+3. `cld broker tests wait <id>`, then `cld broker tests log <id>`.
+
+**Observe / confirm**
+
+- The log shows the old content: the edit made after the start is not part of
+  the run.
+
+### 12.4 No runner commit or workspace
+
+**Steps**
+
+1. During and after a run: `jj log` inside the ticket and
+   `jj workspace list` on the host.
+
+**Observe / confirm**
+
+- `jj log` shows no commit from the runner, and `jj workspace list` shows no
+  runner workspace, during or after the run.
+
+### 12.5 Progress, paging and repeated waits on a long test run
+
+**Steps**
+
+1. Start diskuze's long test run, then poll `cld broker tests status <id>` and
+   page with `cld broker tests log <id> --from <line>`.
+2. `cld broker tests wait <id>` until the run ends.
+
+**Observe / confirm**
+
+- `status` shows `progress` and `idle`; `log --from` pages the whole log with
+  the `next: --from` footer.
+- `wait` returns 124 while the run goes on and again on each call; each call
+  takes under 600 s wall time. The last call returns pytest's 0-5.
+
+### 12.6 Cancel during pytest and during install
+
+**Steps**
+
+1. `cld broker tests cancel <id>` during pytest; repeat on another run during
+   the install phase.
+
+**Observe / confirm**
+
+- The container is gone within `TESTS_CANCEL_GRACE` (plus 5 s), pytest's
+  teardown ran (the DB session is closed), and the state is `cancelled`.
+
+### 12.7 Max runtime
+
+**Steps**
+
+1. `cld broker run-tests --max-runtime 60 <a long test run>`, then
+   `cld broker tests wait <id>`.
+
+**Observe / confirm**
+
+- The state is `timed_out` and `wait` exits 86.
+
+### 12.8 Client killed during wait
+
+**Steps**
+
+1. Start a run, `cld broker tests wait <id>`, and kill the client (Ctrl-C or
+   kill the local process).
+2. `cld broker tests status <id>`.
+
+**Observe / confirm**
+
+- `status` still works and the run continues; a new `wait` picks it up.
+
+### 12.9 `--lf` and the refused cache flags
+
+**Steps**
+
+1. Run tests that fail, then rerun them with `--lf`.
+2. Run clean tests with `--lf`.
+3. Run any test selection with `--ff`, then with `--sw`.
+
+**Observe / confirm**
+
+- Step 1 reruns only the failures.
+- Step 2 is refused with exit 81 (`no earlier finished run ... with failures
+  -- run it without --lf first`).
+- Step 3 is refused with exit 80 and the `use --lf` hint, and starts no run.
+
+### 12.10 Old runner image
+
+**Steps**
+
+1. Point `RUNTESTS_IMAGE` in `broker.conf` at an image without
+   `org.cld.runtests-api=2` (any image built before this change), then
+   `run-tests`.
+
+**Observe / confirm**
+
+- Refused with exit 81 and
+  `denied: image <image> predates background runs -- rebuild it with runtests/build.sh`.
+
+### 12.11 A symlinked `/results/log`
+
+**Steps**
+
+1. Run a test run whose test symlinks `/results/log` to a host file.
+
+**Observe / confirm**
+
+- `cld broker tests log <id>` shows nothing of that file; finalize removes the
+  run's dir without following the link, and the host file is untouched.
+
+### 12.12 Log cap
+
+**Steps**
+
+1. Set `TESTS_LOG_MAX_BYTES=1048576` in `broker.conf` and restart the broker.
+2. Run a test run whose test prints forever, with `-s` (pytest captures test
+   output otherwise, so the cap would not fire).
+
+**Observe / confirm**
+
+- The state is `log_limit`, `wait` exits 86, and the log ends at about 1 MiB.
+
+### 12.13 Removed session container
+
+**Steps**
+
+1. Start a run, then `docker rm -f <session container>` mid-run.
+2. Make the next call (`cld broker tests status`, or `cld-brokerctl sweep`).
+
+**Observe / confirm**
+
+- The run is cancelled with reason `orphan`; `cld-brokerctl sweep` prints one
+  line for it.
+
+### 12.14 `.env` value in the log
+
+**Steps**
+
+1. Run a test run whose test prints a value from `.env`.
+
+**Observe / confirm**
+
+- `cld broker tests log <id>` during the run and
+  `<TESTS_RUNS_ROOT>/<session>/<id>/log` after it both show
+  `<redacted:env>`.
+
+### 12.15 Legacy keys in `cld broker config`
+
+**Steps**
+
+1. In a repo with only the flat keys, `cld broker config`.
+
+**Observe / confirm**
+
+- `project_dir`, `server.command`, `server.port` and `server.health_path` are
+  marked `legacy <key>` and followed by a `move it to [broker...]` warning.

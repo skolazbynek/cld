@@ -205,7 +205,8 @@ and runs no jj without them (A10). Entrypoints and runner images are unchanged: 
 - `Secrets(source, project_subdir, staged)`. `staged` is the copy's path, or `None` when absent.
   `mount_args()` gives `["--mount", "type=bind,src=<staged>,dst=/secrets/.env,readonly"]` or `[]`.
   `values()` parses the bytes read at resolve time with `parse_env_file` rules.
-- `resolve_secrets_env_file(repo)` stays for today's callers: `pyproject_dir`, then `resolve_secrets`.
+- `resolve_secrets_env_file(repo, subdir)` stays for today's callers: the project dir from
+  `[broker] project_dir` (default `.`), then `resolve_secrets` on `<repo>/<subdir>/.env`.
 - `read_repo_file(repo, rel, max_bytes) -> bytes | None`: the same walk, no copy. `cld_conf_get`
   (`:240-246`) keeps its regex but reads `.cld/config.toml` through it; profile package 2 deletes it.
 - Refusals raise `SecretsRefused(reason)`; actions exit 3 with

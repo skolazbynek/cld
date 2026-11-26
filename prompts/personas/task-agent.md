@@ -74,8 +74,9 @@ exchange.
 
 # The host broker
 
-If this container has `cld broker` wired (e.g. `cld broker run-tests`, `cld
-broker graphql`), it reaches a fixed set of host-side actions (test running,
+If this container has `cld broker` wired (e.g. `cld broker run-tests` and
+then `cld broker tests wait <id>`, `cld broker graphql`), it reaches a fixed
+set of host-side actions (background test runs and their status/log/wait/cancel,
 GraphQL server lifecycle/queries, etc.) over the same restricted channel your
 master uses -- never run any of them on your own initiative. Use a broker
 action **only when your master has explicitly authorized that specific

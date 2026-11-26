@@ -107,6 +107,16 @@ container state the broker does not check:
 cld-brokerctl run -C /abs/path/to/lide-api -s cld_host_smoke run-tests -q -x
 ```
 
+`run-tests` starts a background run and prints its id; follow it with the
+same session:
+
+```bash
+cld-brokerctl run -C /abs/path/to/lide-api -s cld_host_smoke tests wait <id>
+```
+
+`tests wait` returns pytest's 0-5 for a finished run, 86 for any other end and
+124 while the run still goes (run it again).
+
 To exercise the real ssh route, a session key and a running container are
 needed -- see the host check in `MANUAL_TESTS.md`, "Broker core".
 
@@ -131,4 +141,7 @@ home mount): cld writes session private keys there. `broker_endpoint` is
 `[user@]host:port`; without `user@` the launcher prefixes the operator's login
 user. Recreate the container so it gets its own key mount.
 
-Then from inside it: `cld broker run-tests -k login -x tests/`.
+Then from inside it: `cld broker run-tests -k login -x tests/`, then
+`cld broker tests wait <id>` with the Bash tool's `timeout` set to `600000`
+(or run it in the background). The repo's `[broker]` settings in its
+`.cld/config.toml` shape both actions; `cld broker config` prints them.

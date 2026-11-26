@@ -154,15 +154,18 @@ task-agent containers install the project automatically, and `cld run` never
 does.
 
 ```bash
-cd /workspace/<slug>/<repo>/<pyproject_dir> || exit 1
+cd /workspace/<slug>/<repo>/<project_dir> || exit 1
 poetry run mypy <target>
 ```
 
 Run poetry from the folder that holds `pyproject.toml`; from the root it
-exits 1 with "Poetry could not find a pyproject.toml file". Pass an explicit
-target: without one mypy exits 2 unless the repo config sets `files`. A
-missing mypy makes `poetry run` exit 1 ("Command not found: mypy") -- same as
-a type error, so read the message; report it, install nothing.
+exits 1 with "Poetry could not find a pyproject.toml file". `<project_dir>`
+is the `project_dir` that `cld broker config` prints (default `.`, the repo
+root; it is host-local, so the container cannot read `.cld/config.toml`).
+Pass an explicit target: without one mypy exits 2 unless
+the repo config sets `files`. A missing mypy makes `poetry run` exit 1
+("Command not found: mypy") -- same as a type error, so read the message;
+report it, install nothing.
 
 ## Exit codes
 

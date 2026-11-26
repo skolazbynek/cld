@@ -346,21 +346,22 @@ container to be running with kind `ticket` or `task-agent`; see
 denied. This covers *any* repo, because the label is set at launch for every one of
 those roles, so it always exists once the container is up.
 
-**Secrets per repo.** Default `<repo>/.env`; overridable by `pyproject_dir` in the
-repo's own `<repo>/.cld/config.toml` (the broker reads that one flat key directly — no
-docker label, no cld import). Relative to the repo root; an absolute or `..` value is
-refused. Both files are read with no symlink followed below the repo. A missing file is
-fine: the runner just runs without it.
+**Secrets per repo.** Default `<repo>/.env`; overridable by `project_dir` in the
+`[broker]` table of the repo's own `<repo>/.cld/config.toml` (the legacy flat
+`pyproject_dir` still works; the broker reads the file itself — no docker label, no cld
+import). Relative to the repo root; an absolute or `..` value is refused. Both files are
+read with no symlink followed below the repo. A missing file is fine: the runner just
+runs without it.
 
-**PROJECT_SUBDIR follows `pyproject_dir`.** `pyproject.toml` and `.env` are assumed to
-share a directory, named directly by `pyproject_dir` (→ `.` by default, `svc` for a
+**PROJECT_SUBDIR follows `project_dir`.** `pyproject.toml` and `.env` are assumed to
+share a directory, named directly by `project_dir` (→ `.` by default, `svc` for a
 `svc/pyproject.toml` + `svc/.env` layout). One knob covers both.
 
-**Decisions (this round):** (A) resolve via the container's labels — no whitelist, no
-per-repo broker config; (spoof) **guarded now** — each session has its own key and the
+**Decisions (this round):** (A) resolve via the container's labels — no whitelist;
+(spoof) **guarded now** — each session has its own key and the
 session comes from sshd, not the request (`docs/design-broker-core.md` section 4), so
 a caller cannot act as another session; (secrets) repo-root `.env` default, per-project
-cld config override rather than a label; (subdir) `PROJECT_SUBDIR` = `pyproject_dir`
+cld config override rather than a label; (subdir) `PROJECT_SUBDIR` = `project_dir`
 directly, since `pyproject.toml` and `.env` always share a directory — one dedicated
 config key.
 

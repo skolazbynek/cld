@@ -17,7 +17,7 @@ cld_broker_wired() {
     [ -n "${CLD_BROKER_ENDPOINT:-}" ] && [ -f /run/secrets/broker-key ] && [ -f /run/secrets/broker-known-hosts ]
 }
 if cld_broker_wired; then
-    echo "[INFO] cld broker ready: run tests via 'cld broker run-tests <pytest args>'"
+    echo "[INFO] cld broker ready: run tests via 'cld broker run-tests' then 'cld broker tests wait <id>'"
 fi
 
 # Append one repo's resolved anchor as `export NAME_ANCHOR=<change id>` to
@@ -112,11 +112,13 @@ EOF
 
 ## Tests and the live GraphQL server
 
-Run the test suite and the GraphQL server through the cld broker. It runs
+Run the tests and the GraphQL server through the cld broker. It runs
 them on the host, with the repo's real secrets (this container has none),
 against your latest edits -- uncommitted ones included.
 
-- Tests: `cld broker run-tests [--repo <name>] [pytest args]` -- skill `broker-run-tests`.
+- Tests: `cld broker run-tests [--repo <name>] [pytest args]` starts a run and
+  prints its id; `cld broker tests wait <id>` follows it (`timeout: 600000`, or
+  run it in the background) -- skill `broker-run-tests`.
 - Server: the `graphql-tester` MCP tools (`start_server`, `query`,
   `restart_server` after edits) -- skill `broker-graphql-server`.
 
