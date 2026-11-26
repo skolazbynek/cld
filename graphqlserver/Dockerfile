@@ -3,8 +3,8 @@
 # Single job: materialize a jj revision into an isolated workspace and run a
 # caller-supplied server command against it. No dependency on any other
 # project. Movable to its own repository together with
-# ../scripts/venv-cache.sh. Mirrors runtests/Dockerfile byte for byte (same
-# toolchain, same CA bundle) -- only entrypoint.sh differs.
+# ../scripts/venv-cache.sh. Mirrors runtests/Dockerfile (same toolchain, same CA
+# bundle) -- only entrypoint.sh and the runtests-api label differ.
 FROM debian:stable-slim
 
 # Pin toolchain versions explicitly; do not track "latest".
@@ -17,7 +17,7 @@ ARG POETRY_VERSION=2.5.1
 # curl also installs jj/poetry below; the readiness probe itself runs
 # host-side (broker/cld-broker.py) -- curl inside the image is for
 # interactive debugging only (`docker exec ... curl localhost:$GQL_PORT`).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         git \
@@ -31,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         default-mysql-client \
         libnss-wrapper \
         openssh-client \
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # jj: static musl binary works on any glibc/musl base.
@@ -42,7 +43,8 @@ RUN curl -fsSL "https://github.com/jj-vcs/jj/releases/download/v${JJ_VERSION}/jj
 
 # The broker refuses an image whose jj is older than 0.38 (broker/cld-broker.py:
 # require_jj_image): older jj reads the repo's own config files.
-LABEL org.cld.jj-version="${JJ_VERSION}"
+LABEL org.cld.jj-version="${JJ_VERSION}" \
+      org.cld.tzdata="1"
 
 # Poetry, pinned.
 RUN curl -sSL https://install.python-poetry.org | \

@@ -34,7 +34,7 @@ set -euo pipefail
 : "${SECRETS_FILE:=/secrets/.env}"
 : "${GQL_WORKSPACE:=gql-${HOSTNAME:-$$}}"
 : "${GQL_PORT:=8000}"
-: "${POETRY_INSTALL_ARGS:=--all-extras --all-groups}"
+: "${POETRY_INSTALL_ARGS=--all-extras --all-groups}"
 if [ -z "${GQL_COMMAND:-}" ]; then
     echo "[graphqlserver] GQL_COMMAND is required -- no guessed server command" >&2
     exit 1
@@ -97,8 +97,42 @@ else
 fi
 cd "$work/$PROJECT_SUBDIR"
 
+# Broker settings win over .env (docs/design-broker-test-jobs.md 6.2, 7.6, 8.1): the values the
+# broker set are saved before the file is sourced and restored after, so `.env` cannot override
+# them. A variable the broker did not set (TZ with no configured timezone) may come from `.env`
+# (user decision 27); the server's own control values are always restored, so `.env` cannot set
+# them.
+source_secrets() {
+    local -a names=() values=() states=()
+    local name i
+    for name in POETRY_INSTALL_ARGS TZ REVISION PROJECT_SUBDIR \
+                GQL_WORKSPACE GQL_PORT GQL_COMMAND; do
+        names+=("$name")
+        values+=("${!name-}")
+        case "$(declare -p "$name" 2>/dev/null)" in
+            "") states+=("unset") ;;
+            "declare -x "*) states+=("exported") ;;
+            *) states+=("-") ;;
+        esac
+    done
+    set -a
+    . "$SECRETS_FILE"
+    set +a
+    for i in "${!names[@]}"; do
+        name=${names[i]}
+        if [ "${states[i]}" = unset ]; then
+            case "$name" in
+                GQL_*) unset "$name" ;;
+            esac
+        else
+            printf -v "$name" '%s' "${values[i]}"
+            if [ "${states[i]}" = exported ]; then export "$name"; else export -n "$name"; fi
+        fi
+    done
+}
+
 if [ -f "$SECRETS_FILE" ]; then
-    set -a; . "$SECRETS_FILE"; set +a
+    source_secrets
     # The broker's own graphql credentials (cld-broker.py:lookup_alias): code
     # under test has no use for them, so keep them out of its environment.
     unset "${!CLD_GRAPHQL_@}"

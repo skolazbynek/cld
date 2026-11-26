@@ -1,8 +1,8 @@
 # runtests -- standalone test runner.
 #
-# Single job: materialize a jj revision into an isolated workspace and run
-# pytest against it. No dependency on any other project. Movable to its own
-# repository together with ../scripts/venv-cache.sh.
+# Single job: check one commit out of a jj/git store and run pytest against it.
+# No dependency on any other project. Movable to its own repository together
+# with ../scripts/venv-cache.sh.
 FROM debian:stable-slim
 
 # Pin toolchain versions explicitly; do not track "latest".
@@ -12,7 +12,7 @@ ARG POETRY_VERSION=2.5.1
 
 # System + build deps. build-essential / pkg-config / default-libmysqlclient-dev
 # cover the C-extension deps (mysqlclient etc.) that target repos commonly pull.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         git \
@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         default-mysql-client \
         libnss-wrapper \
         openssh-client \
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # jj: static musl binary works on any glibc/musl base.
@@ -37,7 +38,10 @@ RUN curl -fsSL "https://github.com/jj-vcs/jj/releases/download/v${JJ_VERSION}/jj
 
 # The broker refuses an image whose jj is older than 0.38 (broker/cld-broker.py:
 # require_jj_image): older jj reads the repo's own config files.
-LABEL org.cld.jj-version="${JJ_VERSION}"
+# org.cld.runtests-api=2: the broker refuses an older image (background runs).
+LABEL org.cld.jj-version="${JJ_VERSION}" \
+      org.cld.runtests-api="2" \
+      org.cld.tzdata="1"
 
 # Poetry, pinned.
 RUN curl -sSL https://install.python-poetry.org | \

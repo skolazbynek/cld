@@ -1,11 +1,11 @@
 # runtests
 
-A standalone, single-job container: run a project's **pytest** suite against a
-specific **jujutsu (jj)** revision in an isolated workspace, without disturbing
-the origin repo's current change (`@`).
+A standalone, single-job container: run a project's **pytest** tests against a
+specific **jujutsu (jj)** commit in a plain checkout, without disturbing the
+origin repo's current change (`@`).
 
-It has no dependency on any other tooling — it knows only a jj store, a revision,
-a secrets file, and pytest arguments.
+It has no dependency on any other tooling — it knows only a jj/git store, a
+revision, a secrets file, and pytest arguments.
 
 ## How it works
 
@@ -13,24 +13,25 @@ The repo whose jj store holds the change is mounted at `/repo`. The broker mount
 the jj/git store there (the eleven rows of `docs/design-secrets-containment.md` section 3.1,
 with the settings and the default workspace's `working_copy` read-only), never the
 checkout, so the entrypoint reads nothing from `/repo` but the store. The
-entrypoint runs:
+entrypoint resolves `REVISION` to a commit id (a 40-hex id is used as is) and
+checks it out with git plumbing from the store's own git dir:
 
 ```
-jj --ignore-working-copy workspace add --name runtests-<id> -r <rev> "$HOME/rt-workspace"
-cd "$HOME/rt-workspace" && jj new <rev>
+git -c core.commitGraph=false --git-dir=<store git dir> --work-tree=$HOME/rt-workspace read-tree <commit>
+git ... checkout-index -a -f
 ```
 
-(`<rev>` is `$REVISION` resolved to a commit id first), which creates an
-**independent** working copy under `$HOME` sharing only `/repo/.jj/repo/store`.
-jj never moves the origin's default-workspace `@` or its bookmarks, so the change
-under test is materialized without touching whatever the user is working on.
-`--ignore-working-copy` keeps jj from snapshotting `/repo`'s
-own working copy -- the user's checkout, possibly mid-edit -- which would race
-their own jj commands into divergent changes. jj then refuses to check the new
-workspace out, so `jj new` inside it does that. The workspace is `forget`-ten on
-exit (even on crash), again without a snapshot, so the run's byproducts leave no
-commit behind. It lives under `$HOME` (not `/`) so it is writable when the
-container runs with `--user`.
+The result is an **independent** plain checkout under `$HOME` (no `.jj`, no
+`.git`) holding exactly that commit. Nothing is written to the store: the
+index lives in `$HOME/rt-index` and is passed to the two git plumbing calls
+only, never exported, so a test that creates its own git repo does not use it.
+Every git call runs with `GIT_NO_REPLACE_OBJECTS=1` and
+`GIT_GRAFT_FILE=/dev/null`, so a replace ref or a graft the agent wrote into
+the store cannot swap the commit. There is no jj workspace and no commit to
+forget; a hidden commit still checks out, because its git object stays in the
+store. `--ignore-working-copy` on the jj call that resolves a revset keeps jj
+from snapshotting `/repo`'s own working copy -- the user's checkout, possibly
+mid-edit.
 
 Secrets (DB hosts/passwords etc.) are read from a mounted env file and sourced
 into pytest's environment only.
@@ -40,14 +41,18 @@ into pytest's environment only.
 | Input | Via | Default | Meaning |
 |---|---|---|---|
 | jj store | `--mount` rows at `/repo` (the broker) or `-v <repo>:/repo` (standalone) | — | repo whose store holds the change; only `.jj` and the git dir are needed |
-| `REVISION` | `-e` | `@` | revset to test (any jj revset); read without a snapshot, so `@` is `/repo`'s last snapshot |
+| `REVISION` | `-e` | `@` | commit id, or a jj revset / git ref to resolve; a revset is read without a snapshot, so `@` is `/repo`'s last snapshot |
 | secrets | `--mount` of the broker's private 0600 copy (the broker) or `-v <file>:/secrets/.env:ro` (standalone) | — | env file, sourced into pytest env; the broker never mounts the repo's own `.env` |
 | `SECRETS_FILE` | `-e` | `/secrets/.env` | override secrets path |
 | `PROJECT_SUBDIR` | `-e` | `.` | dir holding `pyproject.toml` |
 | ssh-agent | `-v <socket>:/run/ssh-agent.sock -e SSH_AUTH_SOCK=/run/ssh-agent.sock` | — | key for `git+ssh://` dependencies; see [git+ssh dependencies](#gitssh-dependencies) |
 | `POETRY_INSTALL_ARGS` | `-e` | `--all-extras --all-groups` | `poetry install` flags (installs test deps however declared); set e.g. `--no-root` or `--with dev` to narrow |
 | `PYTEST_ADDOPTS` | `-e` | `--tb=short --disable-warnings -q --maxfail=30` | default pytest opts; explicit argv still overrides them |
-| `OUTPUT_MAX_BYTES` | `-e` | `65536` | cap on returned output; only the last N bytes (the summary) are emitted |
+| `OUTPUT_MAX_BYTES` | `-e` | `65536` | standalone mode: cap on returned output; only the last N bytes (the summary) are emitted |
+| `CLD_RT_RESULTS_DIR` | `-e` | — | results mode: dir mounted at `/results`; the run writes `events`, `log`, `exit` there |
+| `CLD_RT_DEADLINE` | `-e` | — | results mode: epoch seconds, required; the body is skipped (exit 124) when already past |
+| `CLD_RT_KILL_GRACE` | `-e` | `30` | results mode: seconds between SIGINT and SIGKILL at the deadline |
+| `CLD_RT_LOG_MAX_BYTES` | `-e` | `33554432` | results mode: cap on `log` (via `head -c`) |
 | venv cache | `-v <dir>:/cache` (rw) | — | the repo's own host cache folder holding `venvs/`, `poetry/`, `locks/`; see [Venv cache](#venv-cache) |
 | `VENV_CACHE_IMAGE_ID` | `-e` | — | image id, part of the cache key; the cache is skipped without it |
 | `VENV_CACHE` | `-e` | `on` | `on`, `off`, or `rebuild` (rebuild this key's venv) |
@@ -58,6 +63,47 @@ Requires **Poetry 2.x** (the image ships 2.5.1): it reads PEP 621 `[project]`
 metadata, which Poetry 1.x does not.
 
 The container exits with pytest's exit code.
+
+## Results mode
+
+The broker's background runs set `CLD_RT_RESULTS_DIR` (`/results`, the run's
+`out/` dir). The entrypoint then runs the body -- checkout, install, pytest --
+under one `timeout -s INT -k $CLD_RT_KILL_GRACE $left`, with `left` counted
+from `CLD_RT_DEADLINE`, and writes everything into the results dir instead of
+returning output:
+
+| File | Contents |
+|---|---|
+| `log` | body stdout+stderr, capped by `head -c $CLD_RT_LOG_MAX_BYTES` |
+| `events` | one `<epoch> <name>` line per step: `start`, `checkout`, `install`, `pytest`, then `deadline` (when the time limit stopped the run), `log_limit` (if `log` hit the cap), `done <rc>` |
+| `exit` | the run's exit code (written tmp, then renamed) |
+| `pytest-cache/` | pytest's cache, so the broker can keep `lastfailed` for `--lf` |
+
+The timeout's pid is written to `/tmp/rt-timeout.pid`; the broker's `tests
+cancel` sends it SIGINT, which `timeout` relays, so pytest runs its teardown.
+The body runs in its own session, and its process group is killed with SIGKILL
+once `timeout` returns: a process a test left behind (a server holding the log
+pipe) cannot keep the run from finishing. The kill names the body's process
+group, so a process that started its own session (`setsid`) escapes it and can
+still hold the log pipe; the run then waits until the broker's overdue sweep
+removes the container, which is the backstop.
+`deadline` means the time limit stopped the body: `timeout`'s own codes 124 and
+137 at or past the deadline, or the past-deadline skip. A body that ends on its
+own after the deadline gets no mark. A run that starts already past its deadline
+skips the body and still writes `deadline`, `done 124` and `exit` through the
+outer script's EXIT trap. Results mode without a deadline (`CLD_RT_DEADLINE`
+unset or 0) is a setup failure: `events` gets `start` and `done 2`, `exit` is
+written and the script exits 2 with a message, because a run with no bound
+cannot be told from a timeout.
+
+`CLD_RT_*` values, the broker-set `PYTEST_ADDOPTS`, `POETRY_INSTALL_ARGS`, `TZ`,
+`PROJECT_SUBDIR` and `REVISION`, and the script's own values are saved before
+`.env` is sourced and restored after: broker settings win over `.env`. Only
+variables set before sourcing are restored, so a variable the broker did not
+set (e.g. `TZ` when the settings set no timezone) may come from `.env`; the
+`CLD_RT_*` values and the script's own locals are always restored, so `.env`
+cannot set them. Without `CLD_RT_RESULTS_DIR` the output behaviour is the
+standalone one described above.
 
 ## git+ssh dependencies
 
@@ -85,6 +131,8 @@ RUNTESTS_IMAGE=runtests:dev ./build.sh
 
 The image carries the label `org.cld.jj-version`, set from the `JJ_VERSION` build
 argument. The broker refuses an image whose label is missing or older than 0.38.
+It also carries `org.cld.runtests-api="2"`, required for background runs;
+`run-tests` refuses an older image and asks for a rebuild.
 
 `build.sh` passes `../scripts` as the extra build context `scripts` (for
 `venv-cache.sh`), which needs BuildKit (the default builder since Docker 23).
@@ -126,8 +174,8 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
   runtests:latest -k login -x tests/unit
 ```
 
-Run the whole suite by passing no pytest args. `--user "$(id -u):$(id -g)"`
-keeps any jj store writes owned by the host user; `HOME=/tmp` because that uid
+Run all tests by passing no pytest args. `--user "$(id -u):$(id -g)"`
+keeps the run's files owned by the host user; `HOME=/tmp` because that uid
 may not exist in the image's `/etc/passwd`. For the same reason the entrypoint
 defaults `USER`/`LOGNAME` to `runtests` if unset -- tools that call
 `getpwuid()` on a passwd-less uid (e.g. Python's `getpass.getuser()`) would
