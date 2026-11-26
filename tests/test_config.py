@@ -180,6 +180,30 @@ class TestLoadToml:
         assert _load_toml(p) == {"base_image": "x"}
 
 
+class TestBrokerTable:
+    """`[broker]` is the broker's own table (design section 7): cld accepts it in
+    the repo layer and reads only `project_dir` for the ticket bootstrap."""
+
+    def test_repo_layer_does_not_warn_unknown(self, tmp_path, capsys):
+        proj = _write(
+            tmp_path / ".cld/config.toml",
+            '[broker]\ntimezone = "Europe/Prague"\n[broker.tests]\nmax_runtime = 60\n',
+        )
+        Config.from_env(user_config=tmp_path / "u", project_config=proj)
+        assert "unknown key" not in capsys.readouterr().err
+
+    def test_user_layer_ignored_with_warning(self, tmp_path, capsys):
+        user = _write(tmp_path / "user.toml", '[broker]\ntimezone = "Europe/Prague"\n')
+        proj = _write(tmp_path / ".cld/config.toml", '[broker]\ntimezone = "Europe/Prague"\n')
+        Config.from_env(user_config=user, project_config=proj)
+        assert "repo broker settings live in <repo>/.cld/config.toml" in capsys.readouterr().err
+
+    def test_load_toml_keeps_repo_layer_drops_user_layer(self, tmp_path):
+        p = _write(tmp_path / "c.toml", '[broker]\nproject_dir = "api"\n')
+        assert _load_toml(p) == {"broker": {"project_dir": "api"}}
+        assert _load_toml(p, user_layer=True) == {}
+
+
 class TestUserOnlyKeys:
     """``home_mounts_*`` name host paths that get mounted: only the user config may set them."""
 

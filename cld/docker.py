@@ -806,12 +806,41 @@ def warn_skipped_repo_files(manifest: TicketManifest) -> None:
             warn_skipped_workspace_files(_load_toml(repo_config).get("ignore_gitignore", ()))
 
 
+# The broker's `[broker] project_dir` rule (broker/cld_broker/settings.py `_rel_path`), copied
+# here because cld cannot import the broker package: a relative path with no empty, `.` or `..`
+# parts except a bare `.`, and no character that would break the `;`/`=` encoding below.
+_BOOTSTRAP_PATH_UNSAFE = ';,="'
+
+
+def _bootstrap_project_dir_ok(value: object) -> bool:
+    """Whether the broker would accept *value* as ``[broker] project_dir``."""
+    if not isinstance(value, str):
+        return False
+    if value == ".":
+        return True
+    parts = value.split("/")
+    return (
+        not value.startswith("/") and "" not in parts and "." not in parts
+        and ".." not in parts and not any(char in value for char in _BOOTSTRAP_PATH_UNSAFE)
+    )
+
+
 def _bootstrap_subdir_ok(subdir: object) -> bool:
-    """``pyproject_dir`` comes from the repo and lands in ``CLD_REPO_BOOTSTRAP``, split on ``;`` and ``=``."""
+    """The legacy ``pyproject_dir`` rule: it lands in ``CLD_REPO_BOOTSTRAP``, split on ``;`` and ``=``."""
     return (
         isinstance(subdir, str) and not Path(subdir).is_absolute()
         and ".." not in Path(subdir).parts and not {";", "="} & set(subdir)
     )
+
+
+def _legacy_pyproject_dir(value: object) -> object:
+    """The broker normalises ``.`` parts of the legacy ``pyproject_dir`` with a warning."""
+    if isinstance(value, str) and value != ".":
+        normalised = "/".join(part for part in value.split("/") if part != ".")
+        if normalised != value:
+            log.warning("legacy key pyproject_dir: normalised %r to %r", value, normalised or ".")
+            return normalised or "."
+    return value
 
 
 def ticket_repo_bootstrap(manifest: TicketManifest, cfg: Config) -> str:
@@ -819,8 +848,10 @@ def ticket_repo_bootstrap(manifest: TicketManifest, cfg: Config) -> str:
 
     Format ``<name>=<pyproject subdir>`` joined by ``;``; repos without the
     registry ``bootstrap`` key (ad-hoc repos included) are omitted. The subdir
-    is the repo's own ``pyproject_dir`` (``.cld/config.toml``), default ``.``
-    -- resolved host-side from the same file as ``warn_skipped_repo_files``.
+    is the repo's own ``[broker] project_dir`` (``.cld/config.toml``), then the
+    legacy flat ``pyproject_dir``, default ``.`` -- resolved host-side from the
+    same file as ``warn_skipped_repo_files``. A value the broker would refuse is
+    skipped with a warning, never replaced.
     """
     parts: list[str] = []
     for repo in manifest.repos:
@@ -828,13 +859,22 @@ def ticket_repo_bootstrap(manifest: TicketManifest, cfg: Config) -> str:
         if not entry or not entry.bootstrap:
             continue
         repo_config = Path(repo.path) / ".cld" / "config.toml"
-        subdir = "."
-        if repo_config.is_file():
-            subdir = _load_toml(repo_config).get("pyproject_dir", ".") or "."
-        if not _bootstrap_subdir_ok(subdir):
+        loaded: dict[str, object] = _load_toml(repo_config) if repo_config.is_file() else {}
+        broker = loaded.get("broker")
+        if isinstance(broker, dict) and "project_dir" in broker:
+            subdir, source = broker["project_dir"], "broker.project_dir"
+            ok = _bootstrap_project_dir_ok(subdir)
+        else:
+            subdir = _legacy_pyproject_dir(loaded["pyproject_dir"]) if "pyproject_dir" in loaded else "."
+            subdir = subdir or "."
+            source = "pyproject_dir"
+            ok = _bootstrap_subdir_ok(subdir)
+        if not ok:
             log.warning(
-                "repo '%s': pyproject_dir %r skipped: not a relative path without '..', ';' or '='",
-                repo.name, subdir,
+                "repo '%s': %s %r skipped: %s", repo.name, source, subdir,
+                "must be a relative path, without '.', '..', empty parts, ';', '=', ',' or '\"'"
+                if source == "broker.project_dir"
+                else "not a relative path without '..', ';' or '='",
             )
             continue
         parts.append(f"{repo.name}={subdir}")

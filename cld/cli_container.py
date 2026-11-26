@@ -479,7 +479,7 @@ app.add_typer(msg_app, name="msg")
 def broker(
     ctx: typer.Context,
     action: str = typer.Argument(
-        ..., help="Broker action: run-tests, list-containers, list-repos, task-agent, graphql, run, chain",
+        ..., help="Broker action: run-tests, tests, config, list-containers, list-repos, task-agent, graphql, run, chain",
     ),
 ):
     """Run a host-side action through the cld broker (docs/design-cld-broker.md).

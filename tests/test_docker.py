@@ -1781,6 +1781,68 @@ class TestTicketRepoBootstrap:
         })
         assert ticket_repo_bootstrap(manifest, cfg) == "a=api;b=."
 
+    def test_broker_project_dir_wins_over_pyproject_dir(self, tmp_path):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text(
+            '[broker]\nproject_dir = "broker-api"\npyproject_dir = "legacy-api"\n',
+        )
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == "a=broker-api"
+
+    def test_broker_project_dir_alone(self, tmp_path):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text('[broker]\nproject_dir = "api"\n')
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == "a=api"
+
+    def test_broker_project_dir_dot_is_accepted(self, tmp_path):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text('[broker]\nproject_dir = "."\n')
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == "a=."
+
+    def test_empty_broker_project_dir_skips_not_falls_back(self, tmp_path, caplog):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text(
+            '[broker]\nproject_dir = ""\npyproject_dir = "legacy"\n',
+        )
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == ""
+        assert "broker.project_dir" in caplog.text and "skipped" in caplog.text
+
+    @pytest.mark.parametrize(
+        "value", ["./api", "a/./b", "a//b", "a,b", 'a"b'],
+        ids=["dot-part", "dot-part-nested", "empty-part", "comma", "quote"],
+    )
+    def test_broker_project_dir_the_broker_would_refuse_is_skipped(self, tmp_path, caplog, value):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        escaped = value.replace('"', '\\"')
+        (cld_dir / "config.toml").write_text(f'[broker]\nproject_dir = "{escaped}"\n')
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == ""
+        assert "broker.project_dir" in caplog.text and "skipped" in caplog.text
+
+    def test_legacy_pyproject_dir_is_normalised(self, tmp_path, caplog):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text('pyproject_dir = "./api"\n')
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == "a=api"
+        assert "normalised" in caplog.text
+
+    def test_unsafe_broker_project_dir_skips_the_repo(self, tmp_path, caplog):
+        cld_dir = tmp_path / "a" / ".cld"
+        cld_dir.mkdir(parents=True)
+        (cld_dir / "config.toml").write_text('[broker]\nproject_dir = "../x"\n')
+        cfg = Config(repos={"a": RepoEntry(path=str(tmp_path / "a"), bootstrap=True)})
+        assert ticket_repo_bootstrap(self._manifest(tmp_path, "a"), cfg) == ""
+        assert "broker.project_dir" in caplog.text and "skipped" in caplog.text
+
     @pytest.mark.parametrize(
         "value", ["/etc", "../x", "a/../../x", "a;b=c", "a=b"],
         ids=["absolute", "dotdot", "dotdot-nested", "semicolon", "equals"],

@@ -102,6 +102,10 @@ _TOML_KEYS = {
     "graphql_command",
     "graphql_port",
     "graphql_health_path",
+    # The repo broker settings (docs/design-broker-test-jobs.md section 7):
+    # `[broker]` in a repo's .cld/config.toml is the broker's own, read by its
+    # settings.py. cld reads only project_dir, for the ticket bootstrap.
+    "broker",
 }
 
 
@@ -182,7 +186,14 @@ def _load_toml(path: Path, user_layer: bool = False) -> dict:
     for key in sorted(unknown):
         _log.warning("unknown key '%s' in %s", key, path)
     known = {k: v for k, v in data.items() if k in _TOML_KEYS}
-    if not user_layer:
+    if user_layer:
+        if "broker" in known:
+            _log.warning(
+                "'broker' in %s is ignored: repo broker settings live in "
+                "<repo>/.cld/config.toml", path,
+            )
+            del known["broker"]
+    else:
         for key in sorted(_USER_ONLY_KEYS & known.keys()):
             _log.warning("'%s' in %s is ignored: it is read only from the user config", key, path)
             del known[key]
