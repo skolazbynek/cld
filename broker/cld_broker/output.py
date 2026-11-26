@@ -28,7 +28,10 @@ from .contract import HostError
 _MASKS = (
     (re.compile(r"(TOKEN|KEY|SECRET|PASSWORD)=[^\s,'\"]+", re.IGNORECASE), r"\1=<redacted>"),
     (re.compile(r"/run/secrets/[A-Za-z0-9._/-]+"), "/run/secrets/<redacted>"),
-    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]*@"), r"\1<redacted>@"),
+    # The scheme repetition is bounded: test output is attacker-controlled, and an unbounded
+    # `[A-Za-z0-9+.-]*` backtracks quadratically on a long run of scheme characters with no
+    # `://` (a 1 MiB line stalled finalize for minutes). No URL scheme is this long.
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,31}://)[^/@\s]*@"), r"\1<redacted>@"),
     (re.compile(r'"(token|key|secret|password)"\s*:\s*"[^"]*"', re.IGNORECASE), r'"\1": "<redacted>"'),
 )
 _LITERAL_MARK = "<redacted:env>"

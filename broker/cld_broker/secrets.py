@@ -177,10 +177,9 @@ def resolve_secrets(repo: str, env_file: str, *, operator_path: bool = False, st
     return Secrets(env_file, subdir, staged, data)
 
 
-def resolve_secrets_env_file(repo: str, *, stage: bool = True) -> Secrets:
-    """The project's own .env, following pyproject_dir the same way PROJECT_SUBDIR does for
-    run-tests -- pyproject.toml and .env are assumed to share a directory."""
-    subdir = host.cld_conf_get(repo, "pyproject_dir") or "."
+def resolve_secrets_env_file(repo: str, subdir: str = ".", *, stage: bool = True) -> Secrets:
+    """The project's own .env in *subdir* below *repo* -- pyproject.toml and .env are assumed
+    to share a directory, and the caller reads *subdir* from the repo settings."""
     source = f"{repo}/.env" if subdir == "." else f"{repo}/{subdir}/.env"
     try:
         return resolve_secrets(repo, source, stage=stage)

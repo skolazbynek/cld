@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ from typing import IO, NamedTuple
 from .. import host, output, runner, store
 from ..contract import Action, BadRequest, Denied, Op, Request
 from ..secrets import Secrets
+from ..settings import load_settings
 
 _ALL = frozenset({"ticket", "task-agent", "host"})
 _HOST = frozenset({"host"})
@@ -31,33 +33,33 @@ _HOST = frozenset({"host"})
 
 class GraphqlConfig(NamedTuple):
     command: str
-    port: str
+    port: int
     health_path: str
+    note: str = ""
+    timezone: str = ""
+    install_args: tuple[str, ...] = ()
 
 
-# Per-repo graphql config, soft: does NOT require graphql_command, so status/logs/stop/endpoints
+# Per-repo graphql config, soft: does NOT require a command, so status/logs/stop/endpoints
 # still work (or report "not configured") for a repo that has never been wired up. Only start
-# hard-requires it -- that is the op about to spend a poetry install on it. cld_conf_get parses
-# double-quoted strings only: `graphql_port = 8000` silently yields nothing, it must be `"8000"`.
+# hard-requires it -- that is the op about to spend a poetry install on it. The per-section
+# settings validation replaces the old quoted-string reader and its port/path checks
+# (docs/design-broker-test-jobs.md section 7.6).
 def resolve_graphql_config(repo: str) -> GraphqlConfig:
-    config = GraphqlConfig(
-        host.cld_conf_get(repo, "graphql_command"),
-        host.cld_conf_get(repo, "graphql_port") or "8000",
-        host.cld_conf_get(repo, "graphql_health_path") or "/graphql",
-    )
-    # Both are repo-written and end up in a URL, `-p`, `docker port` and an env var.
-    if not (config.port.isascii() and config.port.isdecimal() and 0 < int(config.port) < 65536):
-        raise Denied(f"denied: graphql_port '{config.port}' in {repo}/.cld/config.toml is not a port number")
-    parts = urllib.parse.urlsplit(config.health_path)
-    if not config.health_path.startswith("/") or parts.scheme or parts.netloc:
-        raise Denied(f"denied: graphql_health_path '{config.health_path}' in {repo}/.cld/config.toml "
-                     "must be a path starting with '/'")
-    return config
+    loaded = load_settings(repo)
+    base, server = loaded.base, loaded.server
+    # The core already reported the base section's warnings for this request (design §7.1).
+    reported = set(loaded.base_warnings)
+    for warning in loaded.warnings:
+        if warning not in reported:
+            print(f"cld-broker: warning: {warning}", file=sys.stderr)
+    return GraphqlConfig(server.command, server.port, server.health_path, server.note,
+                         base.timezone, tuple(base.install_args))
 
 
 def local_url(host_port: str, health_path: str) -> str:
-    """The server's URL from its own parts: the health path (resolve_graphql_config checked it)
-    can only add path and query, never change the host."""
+    """The server's URL from its own parts: the health path (settings validated it) can only add
+    path and query, never change the host."""
     parts = urllib.parse.urlsplit(health_path)
     return urllib.parse.urlunsplit(("http", host_port, parts.path, parts.query, ""))
 
@@ -329,9 +331,9 @@ def do_graphql_start(req: Request) -> int:
     sweep_gql_orphans()
     config = resolve_graphql_config(req.repo)
     if not config.command:
-        raise Denied(f"denied: graphql_command is not set in {req.repo}/.cld/config.toml -- add "
-                     'graphql_command = "..." (quotes required; cld_conf_get silently ignores '
-                     "an unquoted value)")
+        note = f": {config.note}" if config.note else ""
+        raise Denied(f"denied: no server command for {req.repo} -- [broker.server] command in its "
+                     f".cld/config.toml is empty{note}")
     image = host.setting("GRAPHQL_IMAGE")
     cname, wsname = f"cld_gql_{req.caller.name}", f"gql-{req.caller.name}"
 
@@ -356,6 +358,10 @@ def do_graphql_start(req: Request) -> int:
 
     bind = resolve_graphql_bind()
 
+    if config.timezone and not host.label(image, "org.cld.tzdata"):
+        print(f"cld-broker: warning: image {image} has no tzdata -- rebuild graphqlserver to use "
+              f"timezone {config.timezone}", file=sys.stderr)
+
     # The store at /repo is read-write where `jj workspace add` writes objects. The server serves
     # from its own workspace and never touches the caller's @ or bookmarks.
     host.out_strict(
@@ -367,6 +373,8 @@ def do_graphql_start(req: Request) -> int:
         *runner.agent_mount(req.caller.ssh_agent()),
         *runner.venv_cache_args(req.repo, image),
         "-e", f"REVISION={req.revision}", "-e", f"PROJECT_SUBDIR={req.secrets.project_subdir}",
+        *(["-e", f"TZ={config.timezone}"] if config.timezone else []),
+        "-e", f"POETRY_INSTALL_ARGS={shlex.join(config.install_args)}",
         "-e", f"GQL_WORKSPACE={wsname}", "-e", f"GQL_COMMAND={config.command}",
         "-e", f"GQL_PORT={config.port}",
         "-p", f"{bind}:0:{config.port}",

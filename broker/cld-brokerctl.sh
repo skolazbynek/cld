@@ -3,7 +3,7 @@
 # (see ../broker-setup-home.md); day-to-day this is all you need:
 #
 #     cld-brokerctl install
-#     cld-brokerctl start | restart | shutdown | status | logs [N] | requests [N] | graphql-sweep
+#     cld-brokerctl start | restart | shutdown | status | logs [N] | requests [N] | graphql-sweep | sweep
 #     cld-brokerctl run [-C repo] [-r revset] [-s session] [-h] <action> [args...]
 #
 # Everything lives under $CLD_BROKER_DIR (default ~/.cld/broker): the broker
@@ -96,6 +96,17 @@ restart() { shutdown; sleep 0.3; start; }
 # forget` are the broker's, not a copy.
 graphql-sweep() { run graphql sweep; }
 
+# Reap both kinds of host leftovers: orphaned graphql servers and finished,
+# overdue or stray test runs. Each is the broker's own host-only sweep op.
+# `run` execs the broker, so the two sweeps run as child processes of this one.
+sweep() {
+    local self status=0
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    "$self" run graphql sweep || status=1
+    "$self" run tests sweep || status=1
+    return "$status"
+}
+
 # Run one broker action from the host, for debugging -- no sshd, no container.
 # Runs the same ForceCommand with the sshd config's SetEnv lines and an
 # otherwise cleared environment, close to what sshd gives it (sshd's
@@ -137,6 +148,7 @@ case "${1:-}" in
     logs)             tail -n "${2:-40}" "$LOG" 2>/dev/null || echo "no log at $LOG" ;;
     requests)         requests "${2:-40}" ;;
     graphql-sweep)    graphql-sweep ;;
+    sweep)            sweep ;;
     run)              shift; run "$@" ;;
-    *) echo "usage: cld-brokerctl {install|start|restart|shutdown|status|logs [N]|requests [N]|graphql-sweep|run [-h] <action> [args...]}" >&2; exit 2 ;;
+    *) echo "usage: cld-brokerctl {install|start|restart|shutdown|status|logs [N]|requests [N]|graphql-sweep|sweep|run [-h] <action> [args...]}" >&2; exit 2 ;;
 esac

@@ -6,7 +6,8 @@
 #
 # The broker serves ANY repo that has a running master: it resolves the target
 # repo from the calling master container's org.cld.repo-root label, and the
-# secrets path from that repo's own cld config (pyproject_dir, default .).
+# secrets path from that repo's own cld config (`[broker] project_dir`, default
+# `.`; the legacy flat `pyproject_dir` still works).
 # So there is nothing per-repo to configure here -- only broker-wide settings.
 
 RUNTESTS_IMAGE=runtests:latest
@@ -41,9 +42,20 @@ RUNTESTS_IMAGE=runtests:latest
 # repo -- else every run is refused. Copies older than 24 h are deleted at each use.
 # SECRETS_STAGE_DIR=/home/you/.cld/broker-secrets
 
+# Background test runs (docs/design-broker-test-jobs.md 5.11). All integers:
+# a run's hard cap in seconds (60-86400), live runs per session, retention of
+# finished runs in days, the per-run log cap in bytes, and the seconds from the
+# cancel SIGINT to SIGKILL.
+# TESTS_MAX_RUNTIME=7200
+# TESTS_MAX_ACTIVE=2
+# TESTS_KEEP_DAYS=3
+# TESTS_LOG_MAX_BYTES=33554432
+# TESTS_CANCEL_GRACE=30
+# TESTS_RUNS_ROOT=/home/you/.cld/runs
+
 # The forced command runs with a minimal PATH; make jj, docker, cld (the
-# `task-agent` action runs host-side `cld task-agent`), and jq/python3 if your `graphql_command`
-# needs them -- plus any other tools your actions call -- reachable:
+# `task-agent` action runs host-side `cld task-agent`), and jq/python3 if your
+# `[broker.server] command` needs them -- plus any other tools your actions call -- reachable:
 # PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 # Your ssh-agent socket, forwarded into the task-agents the broker

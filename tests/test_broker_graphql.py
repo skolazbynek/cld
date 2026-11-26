@@ -150,7 +150,7 @@ class TestResolveTargetLocal:
     @pytest.fixture(autouse=True)
     def fakebin(self, tmp_path, monkeypatch):
         monkeypatch.setattr(graphql, "resolve_graphql_config",
-                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
+                            lambda repo: graphql.GraphqlConfig("serve", 8000, "/graphql"))
         return _fakebin(tmp_path, monkeypatch, docker='[ "$1" = port ] && echo "172.17.0.1:32768"\n')
 
     def _resolve(self, secrets_path: Path) -> tuple[str, str, str]:
@@ -245,7 +245,7 @@ class TestGraphqlStartRepoMismatch:
     def fakebin(self, tmp_path, monkeypatch):
         monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
         monkeypatch.setattr(graphql, "resolve_graphql_config",
-                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
+                            lambda repo: graphql.GraphqlConfig("serve", 8000, "/graphql"))
         monkeypatch.setattr(graphql, "do_graphql_status", lambda req: print("STATUS_CALLED"))
         return _fakebin(tmp_path, monkeypatch, docker="""
 [ "$1" = inspect ] || exit 1
@@ -414,8 +414,8 @@ class TestAliasNoFollow:
         (repo / ".env").symlink_to(tmp_path / "outside.env")
         return repo / ".env"
 
-    def _read(self, repo: Path) -> secrets.Secrets:
-        return secrets.resolve_secrets_env_file(str(repo), stage=False)
+    def _read(self, repo: Path, subdir: str = ".") -> secrets.Secrets:
+        return secrets.resolve_secrets_env_file(str(repo), subdir, stage=False)
 
     def test_alias_query_reads_a_regular_env_without_staging_it(self, repo, stage):
         (repo / ".env").write_text("CLD_GRAPHQL_URL_DEV=https://dev/graphql\nCLD_GRAPHQL_AUTH_DEV='Bearer abc'\n")
@@ -441,13 +441,12 @@ class TestAliasNoFollow:
         graphql.do_graphql_endpoints(_request(str(repo), secrets_=self._read(repo)))
         assert capsys.readouterr().out == "staging-eu\n"
 
-    def test_endpoints_denied_for_a_symlinked_pyproject_dir(self, repo, tmp_path):
+    def test_endpoints_denied_for_a_symlinked_project_dir(self, repo, tmp_path):
         (tmp_path / "outside").mkdir()
         (tmp_path / "outside" / ".env").write_text("CLD_GRAPHQL_URL_DEV=http://stolen/graphql\n")
         (repo / "api").symlink_to(tmp_path / "outside")
-        _write_cld_config(repo, 'pyproject_dir = "api"\n')
         with pytest.raises(Denied) as excinfo:
-            self._read(repo)
+            self._read(repo, "api")
         assert f"denied: secrets file {repo}/api/.env: " in str(excinfo.value)
 
     def test_fifo_env_denied_without_blocking(self, repo):
@@ -467,37 +466,103 @@ class TestAliasNoFollow:
 
 
 class TestGraphqlConfigChecks:
-    """graphql_port and graphql_health_path are written by the agent and end up in a URL, `-p`,
-    `docker port` and an env var. A health path that is not a plain path could move the URL to
-    another host, where `local` would send the alias credentials."""
+    """server.port and server.health_path end up in a URL, `-p`, `docker port` and an env var. The
+    old quoted-string reader's checks now live in the per-section settings; a legacy flat key
+    still supplies the value."""
 
+    @pytest.mark.parametrize("body", [
+        '[broker.server]\nhealth_path = "{path}"\n',
+        'graphql_health_path = "{path}"\n',
+    ], ids=["broker-table", "legacy-key"])
     @pytest.mark.parametrize("path", ["graphql", "//evil.example/graphql", "http://evil.example/x", "@evil.example",
                                       ":80/x", "evil.example/x", "?x=1"],
                              ids=["no-slash", "authority", "absolute-url", "userinfo", "port", "host", "query-only"])
-    def test_health_path_must_be_a_path_from_the_root(self, repo, path):
-        _write_cld_config(repo, f'graphql_health_path = "{path}"\n')
+    def test_health_path_must_be_a_path_from_the_root(self, repo, body, path):
+        _write_cld_config(repo, body.format(path=path))
         with pytest.raises(Denied) as excinfo:
             graphql.resolve_graphql_config(str(repo))
-        assert "graphql_health_path" in str(excinfo.value)
+        assert "health_path" in str(excinfo.value)
 
+    @pytest.mark.parametrize("body", [
+        '[broker.server]\nhealth_path = "{path}"\n',
+        'graphql_health_path = "{path}"\n',
+    ], ids=["broker-table", "legacy-key"])
     @pytest.mark.parametrize("path", ["/graphql", "/", "/a/b?x=1", "/health/"])
-    def test_plain_health_paths_are_accepted(self, repo, path):
-        _write_cld_config(repo, f'graphql_health_path = "{path}"\n')
+    def test_plain_health_paths_are_accepted(self, repo, body, path):
+        _write_cld_config(repo, body.format(path=path))
         assert graphql.resolve_graphql_config(str(repo)).health_path == path
 
-    @pytest.mark.parametrize("port", ["0", "65536", "-1", "80;x", "8000 -p 22:22", "8 0", "٨٠", "0x50", "1e3"],
-                             ids=["zero", "too-big", "negative", "semicolon", "extra-flag", "space", "arabic-digits",
-                                  "hex", "float"])
-    def test_port_must_be_a_number_in_range(self, repo, port):
+    @pytest.mark.parametrize("port", ["0", "65536", "-1"], ids=["zero", "too-big", "negative"])
+    def test_a_broker_server_port_out_of_range_is_refused(self, repo, port):
+        _write_cld_config(repo, f"[broker.server]\nport = {port}\n")
+        with pytest.raises(Denied) as excinfo:
+            graphql.resolve_graphql_config(str(repo))
+        assert "server.port" in str(excinfo.value)
+
+    @pytest.mark.parametrize("port", ["80;x", "8000 -p 22:22", "8 0", "٨٠", "0x50", "1e3"],
+                             ids=["semicolon", "extra-flag", "space", "arabic-digits", "hex", "float"])
+    def test_a_legacy_port_that_is_not_a_decimal_string_is_refused(self, repo, port):
         _write_cld_config(repo, f'graphql_port = "{port}"\n')
         with pytest.raises(Denied) as excinfo:
             graphql.resolve_graphql_config(str(repo))
         assert "graphql_port" in str(excinfo.value)
 
+    @pytest.mark.parametrize("body", ['[broker.server]\nport = {port}\n', 'graphql_port = "{port}"\n',
+                                      "graphql_port = {port}\n"],
+                             ids=["broker-table", "legacy-quoted", "legacy-unquoted"])
     @pytest.mark.parametrize("port", ["1", "8000", "65535"])
-    def test_ports_in_range_are_accepted(self, repo, port):
-        _write_cld_config(repo, f'graphql_port = "{port}"\n')
-        assert graphql.resolve_graphql_config(str(repo)).port == port
+    def test_ports_in_range_are_accepted(self, repo, body, port):
+        _write_cld_config(repo, body.format(port=port))
+        assert graphql.resolve_graphql_config(str(repo)).port == int(port)
+
+    def test_a_bad_tests_section_does_not_block_server_settings(self, repo):
+        _write_cld_config(repo, '[broker.tests]\nmax_runtime = "soon"\n[broker.server]\nport = 9000\n')
+        assert graphql.resolve_graphql_config(str(repo)).port == 9000
+
+    def test_base_warnings_are_not_printed_again(self, repo, capsys):
+        """The core already reports base warnings for the request (design 7.1)."""
+        _write_cld_config(repo, "[broker]\nmystery = 1\n[broker.server]\nstrange = 2\n")
+        graphql.resolve_graphql_config(str(repo))
+        err = capsys.readouterr().err
+        assert "mystery" not in err
+        assert "strange" in err
+
+    def test_a_bad_tests_section_does_not_block_status(self, repo, monkeypatch):
+        _write_cld_config(repo, '[broker.tests]\nmax_runtime = "soon"\n')
+        monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
+        monkeypatch.setattr(graphql.host, "capture", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, b""))
+        assert graphql.do_graphql_status(_request(str(repo))) == 0
+
+    def test_a_bad_tests_section_does_not_block_start(self, repo, docker_log):
+        _write_cld_config(repo, '[broker.tests]\nmax_runtime = "soon"\n[broker.server]\ncommand = "serve"\n')
+        (repo / ".env").write_text("A=1\n")
+        read = secrets.resolve_secrets_env_file(str(repo))
+        assert graphql.do_graphql_start(_request(str(repo), session="t.x", revision="rev", secrets_=read)) == 0
+
+    def test_start_env_carries_timezone_and_install_args(self, repo, docker_log):
+        _write_cld_config(repo, """
+[broker]
+timezone = "Europe/Prague"
+install_args = ["--only", "main"]
+
+[broker.server]
+command = "serve"
+""")
+        (repo / ".env").write_text("A=1\n")
+        read = secrets.resolve_secrets_env_file(str(repo))
+        graphql.do_graphql_start(_request(str(repo), session="t.x", revision="rev", secrets_=read))
+        args = docker_log.read_text().splitlines()
+        assert "TZ=Europe/Prague" in args
+        assert "POETRY_INSTALL_ARGS=--only main" in args
+
+    def test_no_command_denial_carries_the_note(self, repo, monkeypatch):
+        _write_cld_config(repo, '[broker.server]\nnote = "needs MariaDB"\n')
+        monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
+        with pytest.raises(Denied) as excinfo:
+            graphql.do_graphql_start(_request(str(repo), session="t.x", revision="rev", secrets_=_NO_SECRETS))
+        err = str(excinfo.value)
+        assert f"no server command for {repo}" in err
+        assert err.endswith(": needs MariaDB")
 
     def test_a_bad_health_path_stops_local_before_any_request(self, repo, monkeypatch):
         _write_cld_config(repo, 'graphql_health_path = "//evil.example/x"\n')
@@ -602,7 +667,7 @@ class TestGraphqlStartLeftover:
         forgotten = []
         monkeypatch.setattr(graphql, "sweep_gql_orphans", lambda *args, **kwargs: None)
         monkeypatch.setattr(graphql, "resolve_graphql_config",
-                            lambda repo: graphql.GraphqlConfig("serve", "8000", "/graphql"))
+                            lambda repo: graphql.GraphqlConfig("serve", 8000, "/graphql"))
         monkeypatch.setattr(graphql.store, "forget_workspace", lambda repo, workspace: forgotten.append((repo, workspace)))
         monkeypatch.setattr(graphql.host, "label", lambda container, key: "/repos/a")
         monkeypatch.setattr(graphql.host, "rm_container", lambda name: None)

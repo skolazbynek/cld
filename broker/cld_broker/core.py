@@ -19,6 +19,7 @@ from .actions import REGISTRY
 from .contract import (EXIT_BAD_REQUEST, EXIT_BROKER_ERROR, EXIT_DENIED, EXIT_RESERVED_CHILD,
                        BadRequest, Denied, HostError, OptionSpec, Request)
 from .secrets import resolve_secrets_env_file
+from .settings import load_settings
 
 _MAX_WIRE_BYTES = 1 << 20
 _WIRE_KEYS = frozenset({"v", "action", "repo", "args"})
@@ -42,6 +43,12 @@ def _warn(message: str) -> None:
         print(message, file=sys.stderr)
     except (BrokenPipeError, OSError):
         pass
+
+
+def _report_settings_warnings(warnings: list[str]) -> None:
+    """Settings diagnostics belong to the request that read the section; never fatal."""
+    for warning in warnings:
+        _warn(f"cld-broker: warning: {warning}")
 
 
 def main() -> None:
@@ -123,7 +130,13 @@ def _dispatch(argv: list[str], env: Mapping[str, str], stdin: BinaryIO,
         raise Denied(f"cannot resolve revision for workspace {caller.name} in {repo}")
     secrets = None
     if op.secrets != "none":
-        secrets = resolve_secrets_env_file(repo, stage=op.secrets == "staged")
+        # The core reads only `base`: the `.env` lives in the settings' project dir. Each
+        # action reads the sections it needs itself, so a bad `tests` key never blocks
+        # graphql (design section 7.1, D13).
+        loaded = load_settings(repo)
+        project_dir = loaded.base.project_dir
+        _report_settings_warnings(loaded.warnings)
+        secrets = resolve_secrets_env_file(repo, project_dir, stage=op.secrets == "staged")
         masker.add_literals(value for value in secrets.values().values() if len(value) >= 8)
 
     request = Request(caller=caller, action=action_name, op=op_name, repo=repo, revision=revision,
@@ -285,6 +298,23 @@ def _rotate_log(path: Path) -> None:
         if path.stat().st_size > _LOG_MAX_BYTES:
             os.replace(path, path.with_name(path.name + ".1"))
     except FileNotFoundError:
+        pass
+
+
+def log_notice(message: str) -> None:
+    """Append one broker-generated notice to the request log. The sweep's messages about another
+    session's run name its id and host `.env` paths, so they never reach a caller's stderr
+    (design §5.9). Best effort: a log that cannot be written is nothing."""
+    path = Path(os.path.expanduser(host.setting("REQUEST_LOG")))
+    line = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "route": "notice", "reason": message}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log(path)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(json.dumps(line) + "\n")
+    except OSError:
         pass
 
 

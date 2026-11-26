@@ -11,7 +11,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from .contract import Denied, HostError
+from .contract import HostError
 
 # Broker settings: the process environment overlaid with broker.conf (load_conf).
 CONF: dict[str, str] = {}
@@ -26,7 +26,14 @@ _DEFAULTS = {
     "GRAPHQL_QUERY_TIMEOUT": "30",
     "GRAPHQL_OUTPUT_MAX_BYTES": "65536",
     "SECRETS_STAGE_DIR": "~/.cld/broker-secrets",
+    # Background test runs (docs/design-broker-test-jobs.md 5.11). Integers, read through
+    # setting() by settings.max_runtime_cap() and testruns.
     "TESTS_RUNS_ROOT": "~/.cld/runs",
+    "TESTS_MAX_RUNTIME": "7200",
+    "TESTS_MAX_ACTIVE": "2",
+    "TESTS_KEEP_DAYS": "3",
+    "TESTS_LOG_MAX_BYTES": "33554432",
+    "TESTS_CANCEL_GRACE": "30",
     "REQUEST_LOG": "~/.cld/broker/requests.log",
     # GRAPHQL_URL_ALLOWLIST is deliberately left out here (see check_url_allowlisted):
     # empty means "no raw URLs at all", and that has to be the default, not a value
@@ -125,25 +132,9 @@ def is_repo(path: str) -> bool:
     return os.path.isdir(f"{path}/.jj") or os.path.isdir(f"{path}/.git")
 
 
-def rm_container(name: str) -> None:
-    capture(["docker", "rm", "-f", name])
-
-
-def cld_conf_get(repo: str, key: str) -> str:
-    """A single quoted-string key of a flat cld TOML config (<repo>/.cld/config.toml).
-    Empty if the file or key is absent. Avoids a TOML parser in the broker."""
-    # Local import: secrets owns the no-follow reader and imports this module.
-    from .secrets import SecretsRefused, read_repo_file
-
-    try:
-        data = read_repo_file(repo, ".cld/config.toml")
-    except SecretsRefused as e:
-        raise Denied(f"denied: config file {repo}/.cld/config.toml: {e}") from e
-    if data is None:
-        return ""
-    pattern = re.compile(rf'\s*{re.escape(key)}\s*=\s*"([^"]*)"')
-    return next((match[1] for line in data.decode(errors="surrogateescape").splitlines()
-                 if (match := pattern.match(line))), "")
+def rm_container(name: str) -> bool:
+    """`docker rm -f` the container; True when docker reports it removed."""
+    return capture(["docker", "rm", "-f", name]).returncode == 0
 
 
 def host_registry() -> dict[str, str]:

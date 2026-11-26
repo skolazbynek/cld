@@ -95,7 +95,12 @@ def repo(tmp_path) -> Path:
 def test_registry_is_pinned():
     """Case 1: the action/op table of design section 3.2 is the contract."""
     expected = {
-        ("run-tests", ""): (ALL_KINDS, "mounted", "required", "staged", True),
+        ("run-tests", ""): (ALL_KINDS, "mounted", "required", "read", True),
+        ("tests", "status"): (ALL_KINDS, "optional", "none", "none", True),
+        ("tests", "log"): (ALL_KINDS, "optional", "none", "none", False),
+        ("tests", "wait"): (ALL_KINDS, "optional", "none", "none", False),
+        ("tests", "cancel"): (ALL_KINDS, "optional", "none", "none", True),
+        ("tests", "sweep"): (HOST_ONLY, "none", "none", "none", True),
         ("list-containers", ""): (ALL_KINDS, "none", "none", "none", True),
         ("list-repos", ""): (ALL_KINDS, "none", "none", "none", True),
         ("task-agent", "start"): (TICKET_AND_HOST, "registry", "none", "none", False),
@@ -117,6 +122,7 @@ def test_registry_is_pinned():
         ("graphql", "introspect"): (ALL_KINDS, "mounted", "none", "read", True),
         ("graphql", "endpoints"): (ALL_KINDS, "mounted", "none", "read", True),
         ("graphql", "sweep"): (HOST_ONLY, "none", "none", "none", True),
+        ("config", ""): (ALL_KINDS, "mounted", "none", "read", True),
     }
     actual = {
         (name, op_name): (op.kinds, op.repo, op.revision, op.secrets, op.options is None)

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -270,6 +271,18 @@ class TestMaskOutput:
         assert masker.mask_text("DB_PASSWORD=Abc,12345678") == "DB_<redacted:env>"
         assert masker.mask_text("PASSWORD=correct horse") == "<redacted:env>"
 
+    def test_a_long_pathological_line_masks_in_linear_time(self):
+        """Test output is attacker-controlled: a 1 MiB run of scheme characters with no `://`
+        must not backtrack quadratically (design section 6.3)."""
+        start = time.monotonic()
+        output.mask_output(b"A" * (1 << 20))
+        assert time.monotonic() - start < 1.0
+
+    def test_a_url_with_a_long_scheme_is_still_masked(self):
+        masker = output.Masker()
+        scheme = "s" * 20
+        assert masker.mask_text(f"{scheme}://user:pw@host/db") == f"{scheme}://<redacted>@host/db"
+
 
 class TestCapOutput:
     @pytest.mark.parametrize(
@@ -477,40 +490,40 @@ class TestSecretsResolver:
             raise OSError(errno.EIO, "Input/output error")
 
         monkeypatch.setattr(os, "fstat", fail)
-        assert "cannot read .env: Input/output error" in _refused(secrets.read_repo_file, str(repo), ".env")
+        try:
+            assert "cannot read .env: Input/output error" in _refused(secrets.read_repo_file, str(repo), ".env")
+        finally:
+            # pytest's capture calls os.fstat on the captured fd while leaving the call phase.
+            monkeypatch.undo()
 
     def test_stage_dir_inside_the_mailbox_root_refused(self, repo, tmp_path, conf):
         conf["CLD_MAILBOX_ROOT"] = str(tmp_path)
         (repo / ".env").write_text("A=1\n")
         assert "stage directory" in _refused(self._resolve, repo)
 
-    def _denied(self, repo, pyproject_dir: str) -> str:
-        (repo / ".cld").mkdir(exist_ok=True)
-        (repo / ".cld" / "config.toml").write_text(f'pyproject_dir = "{pyproject_dir}"\n')
+    def _denied(self, repo, subdir: str) -> str:
         with pytest.raises(Denied) as excinfo:
-            secrets.resolve_secrets_env_file(str(repo))
+            secrets.resolve_secrets_env_file(str(repo), subdir)
         return str(excinfo.value)
 
-    @pytest.mark.parametrize("pyproject_dir", ["{repo}/api", "/etc", "../x", "api/../../x"],
+    @pytest.mark.parametrize("subdir", ["{repo}/api", "/etc", "../x", "api/../../x"],
                              ids=["absolute-inside-repo", "absolute-outside", "dotdot", "nested-dotdot"])
-    def test_pyproject_dir_refused_naming_the_source(self, repo, pyproject_dir):
-        pyproject_dir = pyproject_dir.format(repo=repo)
+    def test_an_unsafe_project_subdir_refused_naming_the_source(self, repo, subdir):
+        subdir = subdir.format(repo=repo)
         (repo / "api").mkdir()
         (repo / "api" / ".env").write_text("A=1\n")
-        assert self._denied(repo, pyproject_dir).startswith(f"denied: secrets file {repo}/{pyproject_dir}/.env: ")
+        assert self._denied(repo, subdir).startswith(f"denied: secrets file {repo}/{subdir}/.env: ")
 
-    def test_symlinked_pyproject_dir_folder_refused(self, repo, tmp_path):
+    def test_symlinked_project_dir_folder_refused(self, repo, tmp_path):
         (tmp_path / "outside").mkdir()
         (tmp_path / "outside" / ".env").write_text("A=1\n")
         (repo / "api").symlink_to(tmp_path / "outside")
         assert f"denied: secrets file {repo}/api/.env: symlink or non-directory at api" in self._denied(repo, "api")
 
-    def test_resolve_secrets_env_file_follows_pyproject_dir(self, repo):
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('pyproject_dir = "api"\n')
+    def test_resolve_secrets_env_file_takes_the_project_subdir(self, repo):
         (repo / "api").mkdir()
         (repo / "api" / ".env").write_text("A=1\n")
-        resolved = secrets.resolve_secrets_env_file(str(repo))
+        resolved = secrets.resolve_secrets_env_file(str(repo), "api")
         assert (resolved.source, resolved.project_subdir) == (f"{repo}/api/.env", "api")
 
     def test_denial_never_names_the_copy(self, repo, stage):
@@ -529,46 +542,32 @@ class TestSecretMountArgs:
         assert secrets.Secrets("/r/.env", ".", None, None).mount_args() == []
 
 
-class TestConfigNoFollow:
+class TestEnvFileNoFollow:
+    """resolve_secrets_env_file turns the resolver's refusal into a Denied naming the source; the
+    `.cld/config.toml` cases it used to cover live in tests/test_broker_settings.py."""
+
     @pytest.fixture(autouse=True)
     def _stage(self, stage):
         return stage
 
-    def _denied(self, callable_, *args) -> str:
-        with pytest.raises(Denied) as excinfo:
-            callable_(*args)
-        return str(excinfo.value)
-
-    def test_reads_a_quoted_key(self, repo):
-        (repo / ".cld").mkdir()
-        (repo / ".cld" / "config.toml").write_text('graphql_command = "serve"\n  graphql_port = "9000"\nplain = 1\n')
-        assert host.cld_conf_get(str(repo), "graphql_command") == "serve"
-        assert host.cld_conf_get(str(repo), "graphql_port") == "9000"
-        assert host.cld_conf_get(str(repo), "plain") == ""
-
-    def test_absent_file_or_dir_gives_empty(self, repo):
-        assert host.cld_conf_get(str(repo), "graphql_command") == ""
-        (repo / ".cld").mkdir()
-        assert host.cld_conf_get(str(repo), "graphql_command") == ""
-
     @pytest.mark.parametrize("layout", ["symlinked-dir", "symlinked-file", "fifo", "directory"])
-    def test_refused_config_denied_naming_it(self, repo, tmp_path, layout):
+    def test_refused_env_denied_naming_it(self, repo, tmp_path, layout):
         (tmp_path / "outside").mkdir()
-        (tmp_path / "outside" / "config.toml").write_text('graphql_command = "evil"\npyproject_dir = "x"\n')
+        (tmp_path / "outside" / ".env").write_text("A=evil\n")
         match layout:
             case "symlinked-dir":
-                (repo / ".cld").symlink_to(tmp_path / "outside")
+                (repo / "api").symlink_to(tmp_path / "outside")
             case "symlinked-file":
-                (repo / ".cld").mkdir()
-                (repo / ".cld" / "config.toml").symlink_to(tmp_path / "outside" / "config.toml")
+                (repo / "api").mkdir()
+                (repo / "api" / ".env").symlink_to(tmp_path / "outside" / ".env")
             case "fifo":
-                (repo / ".cld").mkdir()
-                os.mkfifo(repo / ".cld" / "config.toml")
+                (repo / "api").mkdir()
+                os.mkfifo(repo / "api" / ".env")
             case "directory":
-                (repo / ".cld" / "config.toml").mkdir(parents=True)
-        for call in (host.cld_conf_get, secrets.resolve_secrets_env_file):
-            args = (str(repo), "graphql_command") if call is host.cld_conf_get else (str(repo),)
-            assert f"denied: config file {repo}/.cld/config.toml: " in self._denied(call, *args)
+                (repo / "api" / ".env").mkdir(parents=True)
+        with pytest.raises(Denied) as excinfo:
+            secrets.resolve_secrets_env_file(str(repo), "api")
+        assert f"denied: secrets file {repo}/api/.env: " in str(excinfo.value)
 
 
 class TestStoreMountParity:
